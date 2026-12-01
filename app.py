@@ -47,6 +47,19 @@ HEADERS = {
     "Upgrade-Insecure-Requests": "1",
 }
 
+_THREAD_LOCAL = threading.local()
+
+
+def get_http_session():
+    """Restituisce una requests.Session riutilizzabile per singolo thread (più veloce)."""
+    sess = getattr(_THREAD_LOCAL, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        sess.headers.update(HEADERS)
+        _THREAD_LOCAL.session = sess
+    return sess
+
+
 EMAIL_REGEX = r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}"
 
 # Telefono da testo SOLO con contesto esplicito (evita di scambiare P.IVA per telefoni)
@@ -112,6 +125,14 @@ DOMINI_NON_UFFICIALI = (
     "sentry.io", "schema.org", "w3.org",
 )
 
+# Esclusioni mirate SOLO per la ricerca del sito ufficiale su DuckDuckGo
+# (NON usate nella ricerca fiscale di P.IVA/CF)
+DDG_ESCLUSIONI_DIRECTORY = (
+    "-site:ufficiocamerale.it -site:aziende.it -site:money.it "
+    "-site:reportaziende.it -site:fatturatoitalia.it -site:dnb.com "
+    "-site:informazione-aziende.it -site:registroaziende.it"
+)
+
 PREFISSI_HOST_DIRECTORY = (
     "aziende.", "imprese.", "elenco.", "directory.", "visure.",
     "piva.", "fatturato.", "report.", "bilanci.", "registro.",
@@ -171,11 +192,6 @@ def leggi_credenziali_supabase():
 
 
 def _supabase_headers(key, extra=None):
-    """
-    Prepara gli header corretti sia per le nuove chiavi sb_secret_...
-    (solo header `apikey` + User-Agent server non-browser)
-    sia per le chiavi JWT legacy.
-    """
     h = {
         "apikey": key,
         "User-Agent": "PCF-Streamlit-Server/1.0",
@@ -188,7 +204,6 @@ def _supabase_headers(key, extra=None):
 
 
 def sanitizza_percorso_storage(nome_file):
-    """Converte il nome file in un percorso ASCII sicuro per Supabase Storage."""
     norm = unicodedata.normalize("NFKD", str(nome_file)).encode("ascii", "ignore").decode("ascii")
     norm = re.sub(r"[^A-Za-z0-9._-]+", "_", norm).strip("._")
     return norm or "file_elaborato.xlsx"
@@ -303,10 +318,6 @@ def supabase_elimina_ricerca(job_id, storage_path="", supa_url="", supa_key=""):
 # ==========================================
 @st.cache_resource
 def get_job_store():
-    """
-    Memoria condivisa sul server Streamlit: sopravvive alla chiusura accidentale
-    della scheda browser e permette di seguire PCF1, PCF2 e PCF3 in parallelo.
-    """
     return {
         "lock": threading.Lock(),
         "profili": {},
@@ -404,9 +415,9 @@ Le ricerche girano in **background** separatamente per **PCF1**, **PCF2** e **PC
 ### Cosa trova e quando lo trova
 L'app cerca di darti solo contatti affidabili: se non è sicura di un dato, preferisce lasciarlo vuoto piuttosto che inventarlo o mischiarlo.
 
-Per ogni azienda controlla prima i dati fiscali (se ci sono P.IVA o C.F.), passa su **Google Maps** e scansiona subito il **sito ufficiale** (sia quello eventualmente già presente nel tuo file, sia quello trovato su Maps) per cercare email e recapiti.
+Per ogni azienda controlla prima i dati fiscali (se necessari), passa su **Google Maps** e scansiona subito il **sito ufficiale** (sia quello eventualmente già presente nel tuo file, sia quello trovato su Maps) per cercare email e recapiti.
 
-Se mancano ancora email, telefono o sito, fa una ricerca extra su **DuckDuckGo** (anche direttamente sul dominio del sito ufficiale e, se attivo, un recupero su **Google Search**) per provare a completare i contatti e recuperare i link ai social o a PagineGialle/PagineBianche.
+Se manca ancora almeno uno tra email, telefono o sito web, fa una ricerca mirata su **DuckDuckGo** (anche direttamente sul dominio del sito ufficiale e, se attivo, un recupero su **Google Search**) per completare i contatti e recuperare i link ai social o a PagineGialle/PagineBianche.
 
 ### La tua privacy
 Le tue **email e numeri di telefono già salvati non vengono mai letti** dai motori di ricerca o dai servizi esterni durante la ricerca: l'app li nasconde prima di partire e li rimette a posto solo alla fine, via codice.
@@ -444,7 +455,6 @@ PCF si adatta in automatico: riconosce i nomi di colonna più comuni anche se sc
 
 
 def carica_chiavi_profilo(nome_profilo):
-    """Legge la coppia di API Key (Maps + Gemini) dai Secrets di Streamlit Cloud."""
     chiave_maps_nome, chiave_gemini_nome = PROFILI_SECRETS[nome_profilo]
     try:
         maps_k = str(st.secrets.get(chiave_maps_nome, "") or "").strip()
@@ -572,11 +582,9 @@ def valore_presente(val):
 
 
 def normalizza_sito_input(val):
-    """Pulisce e valida un URL fornito dall'utente nel file di input."""
     if not valore_presente(val):
         return ""
     testo = str(val).strip()
-    # Se ci sono più link nella cella, prende il primo valido
     for pezzo in re.split(r"[\s,;]+", testo):
         u = pezzo.strip().strip(".,;()[]<>\"'")
         if not u or "." not in u:
@@ -721,6 +729,31 @@ def radice_dominio(dominio):
         return ""
     parti = dominio.lower().replace("www.", "").split(".")
     return parti[-2] if len(parti) >= 2 else parti[0]
+
+
+def punteggio_somiglianza_dominio(url, nome_azienda):
+    """Restituisce un punteggio di priorità per ordinare i siti candidati trovati su DDG."""
+    dom = estrai_dominio(url)
+    rad = radice_dominio(dom)
+    if not dom:
+        return 0
+    nome_breve = estrai_nome_commerciale(nome_azienda)
+    nome_comp = re.sub(r"[^a-z0-9]", "", normalizza_sigle_nome(nome_breve))
+    rad_comp = re.sub(r"[^a-z0-9]", "", rad)
+    tokens = token_significativi_azienda(nome_breve) or token_significativi_azienda(nome_azienda)
+
+    score = 0
+    if len(nome_comp) >= 4 and rad_comp == nome_comp:
+        score += 10
+    elif len(nome_comp) >= 4 and (nome_comp in rad_comp or rad_comp in nome_comp):
+        score += 7
+    else:
+        for t in tokens:
+            if len(t) >= 3 and t in dom:
+                score += 3
+    if dom.endswith((".it", ".com", ".eu", ".io", ".tech", ".ai")):
+        score += 1
+    return score
 
 
 def is_email_pec(email_str):
@@ -1131,8 +1164,8 @@ def formatta_tempo(secondi):
     return f"{sec}s"
 
 
-def ddg_cerca_con_retry(query, max_results=6):
-    for tentativo in range(3):
+def ddg_cerca_con_retry(query, max_results=12):
+    for tentativo in range(2):
         try:
             with DDGS() as ddgs:
                 items = list(ddgs.text(query, region="it-it", max_results=max_results))
@@ -1140,8 +1173,8 @@ def ddg_cerca_con_retry(query, max_results=6):
                     return items
         except Exception:
             pass
-        if tentativo < 2:
-            time.sleep(1.0 * (tentativo + 1))
+        if tentativo == 0:
+            time.sleep(0.6)
     return []
 
 
@@ -1267,7 +1300,6 @@ def prepara_backup_e_copia_oscurata(df_originale, cols_map):
     col_cf = cols_map["cf"]
 
     # Cancella meccanicamente Email e Telefono originali prima della ricerca
-    # Il Sito Web pubblico viene invece letto e normalizzato per scansionarlo
     df_lavoro = df_backup.copy(deep=True)
     for col_sensibile in [col_email, col_tel]:
         if col_sensibile and col_sensibile in df_lavoro.columns:
@@ -1335,6 +1367,7 @@ def cerca_su_ufficio_camerale(
     piva_nota="",
     cf_noto="",
 ):
+    sess = get_http_session()
     nome_breve = estrai_nome_commerciale(nome_azienda)
     ha_chiave_nota = bool(piva_nota or cf_noto)
 
@@ -1367,7 +1400,7 @@ def cerca_su_ufficio_camerale(
             titolo_pag = titolo_item
 
             try:
-                resp = requests.get(link, headers=HEADERS, timeout=(4, 6), verify=False)
+                resp = sess.get(link, timeout=(3, 5), verify=False)
                 if resp.status_code == 200:
                     soup = BeautifulSoup(resp.text, "html.parser")
                     if soup.title and soup.title.string:
@@ -1476,7 +1509,7 @@ def cerca_su_google_places(
     cap_hint="",
     persona_senza_sede=False,
 ):
-    """Restituisce (lista_risultati, eventuale_messaggio_errore) — 100% thread-safe."""
+    sess = get_http_session()
     url = "https://places.googleapis.com/v1/places:searchText"
     headers = {
         "Content-Type": "application/json",
@@ -1521,7 +1554,7 @@ def cerca_su_google_places(
         payload = {"textQuery": query, "maxResultCount": 5}
 
         try:
-            response = requests.post(url, json=payload, headers=headers, timeout=10)
+            response = sess.post(url, json=payload, headers=headers, timeout=8)
             data = response.json()
 
             if "error" in data:
@@ -1631,7 +1664,7 @@ def cerca_su_google_places(
 
 
 # ==========================================
-# FALLBACK MIRATO SUL DOMINIO UFFICIALE
+# FALLBACK MIRATO SUL DOMINIO UFFICIALE (ANCHE "@dominio" ESTERNO)
 # ==========================================
 def cerca_contatti_su_dominio_ddg(dominio, piva_nota="", cf_noto=""):
     if not dominio:
@@ -1644,31 +1677,38 @@ def cerca_contatti_su_dominio_ddg(dominio, piva_nota="", cf_noto=""):
 
     queries = [
         f"site:{dominio} email OR contatti OR mail OR privacy",
-        f'site:{dominio} "@"',
+        f'"@{dominio}"',
     ]
 
     for q_idx, q in enumerate(queries):
-        items = ddg_cerca_con_retry(q, max_results=6)
+        items = ddg_cerca_con_retry(q, max_results=8)
         for item in items:
             link = item.get("href", "")
-            if estrai_dominio(link) != dominio:
-                continue
             snippet = item.get("title", "") + " " + item.get("body", "")
+            if q_idx == 0 and estrai_dominio(link) != dominio:
+                continue
+
             em_s, tel_s = estrai_contatti_da_testo_sicuri(
                 snippet, piva_nota=piva_nota, cf_noto=cf_noto
             )
+            if q_idx == 1:
+                # Per la ricerca globale "@dominio", accetta solo email con quel dominio esatto
+                em_s = [e for e in em_s if e.endswith(f"@{dominio}")]
+                tel_s = []
+
             emails.extend(em_s)
             telefoni.extend(tel_s)
 
-            p_s, _ = estrai_dati_fiscali_da_testo(snippet)
-            pive.extend(p_s)
-            if testo_contiene_chiave_fiscale(snippet, piva_nota, cf_noto):
-                match_fiscale = True
+            if q_idx == 0:
+                p_s, _ = estrai_dati_fiscali_da_testo(snippet)
+                pive.extend(p_s)
+                if testo_contiene_chiave_fiscale(snippet, piva_nota, cf_noto):
+                    match_fiscale = True
 
         if emails:
             break
         if q_idx == 0:
-            time.sleep(0.4)
+            time.sleep(0.25)
 
     radice = radice_dominio(dominio)
     emails_uniche = list(dict.fromkeys(emails))
@@ -1703,6 +1743,7 @@ def estrai_dati_da_sito(
     if not sembra_sito_ufficiale(url_sito):
         return False, "", "", "", [], [], False, False, {}
 
+    sess = get_http_session()
     dominio_base = estrai_dominio(url_sito)
     radice_dom = radice_dominio(dominio_base)
 
@@ -1741,9 +1782,7 @@ def estrai_dati_da_sito(
             return None
         url_scansionati.add(url_norm)
         try:
-            resp = requests.get(
-                target_url, headers=HEADERS, timeout=(5, 10), verify=False
-            )
+            resp = sess.get(target_url, timeout=(3, 6), verify=False)
             if resp.status_code != 200:
                 return None
 
@@ -1850,12 +1889,15 @@ def estrai_dati_da_sito(
     if not da_input_utente and len(set(pive_trovate)) >= 4 and not match_fiscale:
         return False, "", "", "", [], [], False, False, {}
 
-    if (
+    # Stop anticipato: se il sito viene dal file utente e ha già trovato email+tel (e P.IVA se mancava), evita pagine inutili
+    serve_esplorare = (
         len(emails_trovate) == 0
         or len(telefoni_trovati) == 0
-        or len(pive_trovate) == 0
-        or (bool(piva_nota or cf_noto) and not match_fiscale)
-    ):
+        or (not piva_nota and len(pive_trovate) == 0)
+        or (not da_input_utente and bool(piva_nota or cf_noto) and not match_fiscale)
+    )
+
+    if serve_esplorare:
         pagine_da_visitare = []
         viste_pag = set()
         parole_contatti = [
@@ -1886,19 +1928,21 @@ def estrai_dati_da_sito(
                     else:
                         pagine_da_visitare.append(link_completo)
 
-        for link in pagine_da_visitare[:6]:
+        for link in pagine_da_visitare[:5]:
             scansiona_pagina(link)
+            if da_input_utente and len(emails_trovate) > 0 and len(telefoni_trovati) > 0:
+                break
             if (
-                len(emails_trovate) > 1
+                len(emails_trovate) > 0
                 and len(telefoni_trovati) > 0
-                and (match_fiscale or len(pive_trovate) > 0)
+                and (match_fiscale or len(pive_trovate) > 0 or not (piva_nota or cf_noto))
             ):
                 break
 
         if len(emails_trovate) == 0:
             parsed_root = urllib.parse.urlparse(url_sito)
             base_origin = f"{parsed_root.scheme}://{parsed_root.netloc}"
-            for path_std in ["/contatti/", "/contatti", "/contact/", "/contact", "/privacy/", "/privacy-policy/"]:
+            for path_std in ["/contatti/", "/contatti", "/contact/", "/contact", "/privacy-policy/"]:
                 scansiona_pagina(base_origin + path_std)
                 if len(emails_trovate) > 0:
                     break
@@ -1921,7 +1965,6 @@ def estrai_dati_da_sito(
     ):
         return False, "", "", "", [], [], False, True, {}
 
-    # Priorità per i recapiti quando il sito ne ha molti (es. consorzi, hub, società con più uffici)
     prefissi_prioritari = ("info@", "segreteria@", "contatti@", "amministrazione@", "ufficio@")
     if len(telefoni_trovati) > 4:
         telefoni_trovati = telefoni_trovati[:2]
@@ -2034,11 +2077,12 @@ def estrai_dati_da_sito(
 
 
 # ==========================================
-# LIVELLO 3: RICERCA WEB ESTESA DUCKDUCKGO
+# LIVELLO 3: RICERCA WEB ESTESA DUCKDUCKGO (OTTIMIZZATA)
 # ==========================================
 def visita_scheda_terza_verificata(
     url, nome_azienda, citta="", cap="", piva_nota="", cf_noto=""
 ):
+    sess = get_http_session()
     url_low = url.lower()
     if any(x in url_low for x in ["/ricerca/", "/cerca/", "/elenco/", "search?"]):
         return [], [], [], []
@@ -2054,7 +2098,7 @@ def visita_scheda_terza_verificata(
         return [], [], [], []
 
     try:
-        resp = requests.get(url, headers=HEADERS, timeout=(4, 6), verify=False)
+        resp = sess.get(url, timeout=(3, 5), verify=False)
         if resp.status_code != 200:
             return [], [], [], []
 
@@ -2125,18 +2169,28 @@ def cerca_su_duckduckgo_web(
     dominio_verificato="",
 ):
     nome_breve = estrai_nome_commerciale(nome_azienda)
+    varianti = genera_varianti_nome_ricerca(nome_azienda)
+    nome_q = varianti[0] if varianti else nome_breve
     tokens_az = token_significativi_azienda(nome_breve) or token_significativi_azienda(nome_azienda)
 
     queries = []
     if piva_nota:
-        queries.append(f'"{piva_nota}"')
+        queries.append(f'"{piva_nota}" {DDG_ESCLUSIONI_DIRECTORY}')
     elif cf_noto:
-        queries.append(f'"{cf_noto}" {nome_breve}'.strip())
+        queries.append(f'"{cf_noto}" {nome_breve} {DDG_ESCLUSIONI_DIRECTORY}'.strip())
 
     query_base = (
-        f"{nome_breve} {localita} Italia" if localita else f"{nome_breve} Italia"
+        f'"{nome_q}" {localita} Italia {DDG_ESCLUSIONI_DIRECTORY}'
+        if localita
+        else f'"{nome_q}" Italia {DDG_ESCLUSIONI_DIRECTORY}'
     )
     queries.append(query_base)
+
+    # Query mirata per contatti / sito ufficiale
+    query_contatti = (
+        f'"{nome_breve}" (contatti OR email OR "sito ufficiale") {localita} {DDG_ESCLUSIONI_DIRECTORY}'.strip()
+    )
+    queries.append(query_contatti)
 
     risultato = {
         "Query_Web_Usata": " || ".join(queries),
@@ -2162,7 +2216,7 @@ def cerca_su_duckduckgo_web(
     siti_radice_visti = set()
 
     for q_idx, query in enumerate(queries):
-        items = ddg_cerca_con_retry(query, max_results=8)
+        items = ddg_cerca_con_retry(query, max_results=12)
         for item in items:
             link = item.get("href", "")
             if not link or link in link_visitati:
@@ -2222,25 +2276,25 @@ def cerca_su_duckduckgo_web(
                 root_url = f"{parsed.scheme}://{parsed.netloc}"
                 if root_url not in siti_radice_visti:
                     siti_radice_visti.add(root_url)
-                    candidati_sito.append(
-                        (0 if q_idx == 0 and (piva_nota or cf_noto) else 1, root_url)
-                    )
+                    somiglianza = punteggio_somiglianza_dominio(root_url, nome_azienda)
+                    bonus_fisc = 5 if (q_idx == 0 and (piva_nota or cf_noto)) else 0
+                    candidati_sito.append((-(somiglianza + bonus_fisc), root_url))
             else:
                 if len(altri_link) < 3 and (match_fisc_snip or match_nome_snip):
                     altri_link.append(link)
 
-        if (
-            q_idx == 0
-            and len(queries) > 1
-            and (emails_totali and telefoni_totali and (candidati_sito or dominio_verificato))
-        ):
+        # Se abbiamo già contatti e almeno un buon candidato sito (o dominio già noto), fermiamo le query extra
+        ha_buon_sito = bool(dominio_verificato) or any(s <= -7 for s, _ in candidati_sito)
+        if q_idx == 0 and emails_totali and telefoni_totali and ha_buon_sito:
             break
-        if q_idx == 0 and len(queries) > 1:
-            time.sleep(0.5)
+        if q_idx == 1 and (emails_totali or telefoni_totali) and ha_buon_sito:
+            break
+        if q_idx < len(queries) - 1:
+            time.sleep(0.25)
 
     if cerca_sito_ufficiale and candidati_sito:
         candidati_sito.sort(key=lambda x: x[0])
-        for _, root_url in candidati_sito[:3]:
+        for _, root_url in candidati_sito[:4]:
             (
                 verificato,
                 motivo,
@@ -2469,7 +2523,7 @@ def cerca_piva_cf_fallback(
 
     miglior_candidato = None
 
-    for query in queries:
+    for q_idx, query in enumerate(queries):
         items = ddg_cerca_con_retry(query, max_results=5)
         for item in items:
             link = item.get("href", "")
@@ -2511,7 +2565,8 @@ def cerca_piva_cf_fallback(
 
         if miglior_candidato is not None and miglior_candidato[0] >= 12:
             break
-        time.sleep(0.4)
+        if q_idx < len(queries) - 1:
+            time.sleep(0.25)
 
     if miglior_candidato is not None:
         return miglior_candidato[1], miglior_candidato[2]
@@ -2865,7 +2920,7 @@ def esegui_ricerca_background(
     gemini_avviso_mostrato = False
     gemini_disabilitato_errore = False
     tempo_inizio = time.time()
-    stima_iniziale_per_riga = 5.5
+    stima_iniziale_per_riga = 3.5
     created_at_iso = datetime.now(timezone.utc).isoformat()
 
     def aggiorna_job_memoria(**campi):
@@ -2945,16 +3000,15 @@ def esegui_ricerca_background(
                 ),
             )
 
-            # PRE-VERIFICA FISCALE: ricava sede/CAP reali da Ufficio Camerale
+            # PRE-VERIFICA FISCALE: eseguita SOLO se c'è P.IVA/CF ma MANCA la località
             piva_pre, cf_pre, citta_fiscale, cap_fiscale, confermato_pre = "", "", "", "", False
-            if piva_nota or cf_noto:
+            if (piva_nota or cf_noto) and not localita:
                 piva_pre, cf_pre, citta_fiscale, cap_fiscale, confermato_pre = cerca_su_ufficio_camerale(
                     azienda,
                     citta=localita,
                     piva_nota=piva_nota,
                     cf_noto=cf_noto,
                 )
-                time.sleep(0.35)
 
             loc_per_maps = localita or citta_fiscale
             persona_senza_sede = bool(
@@ -2984,7 +3038,7 @@ def esegui_ricerca_background(
                 indirizzo_maps = dati_maps.get("Indirizzo", "")
                 cap_maps = dati_maps.get("CAP", "") or cap_fiscale
 
-                # PRIORITÀ 1 FISCALE: Ufficio Camerale se P.IVA non ancora nota
+                # PRIORITÀ 1 FISCALE: Ufficio Camerale solo se P.IVA non è ancora nota
                 piva_finale = piva_pre or piva_nota
                 cf_finale = cf_pre or cf_noto
                 if not piva_finale and not (cf_noto and is_cf_persona_fisica(cf_noto)):
@@ -2998,7 +3052,6 @@ def esegui_ricerca_background(
                     )
                     piva_finale = piva_uc or piva_finale
                     cf_finale = cf_uc or cf_finale
-                    time.sleep(0.35)
 
                 # LIVELLO 2: Sito Web (PRIMA il sito fornito nel file utente, POI eventuale sito da Google Maps)
                 sito_verificato = ""
@@ -3116,7 +3169,7 @@ def esegui_ricerca_background(
                 if not piva_finale and cf_finale and valida_piva(cf_finale) and "fondazione" not in azienda.lower():
                     piva_finale = cf_finale
 
-                # LIVELLO 3: DuckDuckGo Web
+                # LIVELLO 3: DuckDuckGo Web (si salta SOLO se abbiamo già email, telefono E sito)
                 pive_web = []
                 cf_web = []
                 manca_tel = not (dati_maps["Telefono_Maps"] or tel_sito)
@@ -3137,7 +3190,6 @@ def esegui_ricerca_background(
                     if not sito_verificato and dati_web.get("Sito_Web_Trovato_DDG"):
                         sito_verificato = dati_web["Sito_Web_Trovato_DDG"]
                         motivo_verifica = dati_web.get("Motivo_Verifica_DDG", "")
-                    time.sleep(0.5)
                 else:
                     dati_maps.update(
                         {
@@ -3154,7 +3206,6 @@ def esegui_ricerca_background(
                             "Albi_Portali_Directory": "",
                         }
                     )
-                    time.sleep(0.15)
 
                 for sk in ["Facebook", "Instagram", "LinkedIn", "TikTok"]:
                     if not dati_maps.get(sk) and socials_trovati.get(sk):
@@ -3520,7 +3571,7 @@ def avvia_job_background(
             "totale_righe": len(df_lavoro),
             "righe_elaborate": 0,
             "azienda_corrente": "",
-            "eta_secondi": len(df_lavoro) * 5.5,
+            "eta_secondi": len(df_lavoro) * 3.5,
             "messaggio_stato": f"[{profilo}] Avvio ricerca in background su {len(df_lavoro)} imprese...",
             "warnings": [],
             "errore": "",

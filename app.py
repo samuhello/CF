@@ -1,3 +1,4 @@
+import gc
 import hmac
 import io
 import json
@@ -46,19 +47,6 @@ HEADERS = {
     "Accept-Language": "it-IT,it;q=0.9,en-US;q=0.8,en;q=0.7",
     "Upgrade-Insecure-Requests": "1",
 }
-
-_THREAD_LOCAL = threading.local()
-
-
-def get_http_session():
-    """Restituisce una requests.Session riutilizzabile per singolo thread (più veloce)."""
-    sess = getattr(_THREAD_LOCAL, "session", None)
-    if sess is None:
-        sess = requests.Session()
-        sess.headers.update(HEADERS)
-        _THREAD_LOCAL.session = sess
-    return sess
-
 
 EMAIL_REGEX = r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}"
 
@@ -125,12 +113,6 @@ DOMINI_NON_UFFICIALI = (
     "sentry.io", "schema.org", "w3.org",
 )
 
-# Esclusioni mirate leggere SOLO per la ricerca del sito ufficiale su DuckDuckGo
-# (NON usate nella ricerca fiscale di P.IVA/CF)
-DDG_ESCLUSIONI_DIRECTORY = (
-    "-site:ufficiocamerale.it -site:aziende.it -site:money.it -site:dnb.com"
-)
-
 PREFISSI_HOST_DIRECTORY = (
     "aziende.", "imprese.", "elenco.", "directory.", "visure.",
     "piva.", "fatturato.", "report.", "bilanci.", "registro.",
@@ -174,11 +156,13 @@ PROFILI_SECRETS = {
 
 SUPABASE_BUCKET = "pcf-storico"
 SUPABASE_TABLE = "storico_ricerche"
-CHECKPOINT_OGNI_N_RIGHE = 15
+CHECKPOINT_JSON_OGNI_N_RIGHE = 25
+CHECKPOINT_EXCEL_OGNI_N_RIGHE = 100
+MAX_HTML_BYTES = 500_000
 
 
 # ==========================================
-# GESTORE SUPABASE (STORICO PERMANENTE VIA REST API, ZERO LIBRERIE EXTRA)
+# GESTORE SUPABASE (STORICO PERMANENTE + CHECKPOINT RIPRESA)
 # ==========================================
 def leggi_credenziali_supabase():
     try:
@@ -190,6 +174,11 @@ def leggi_credenziali_supabase():
 
 
 def _supabase_headers(key, extra=None):
+    """
+    Prepara gli header corretti sia per le nuove chiavi sb_secret_...
+    (solo header `apikey` + User-Agent server non-browser)
+    sia per le chiavi JWT legacy.
+    """
     h = {
         "apikey": key,
         "User-Agent": "PCF-Streamlit-Server/1.0",
@@ -202,9 +191,17 @@ def _supabase_headers(key, extra=None):
 
 
 def sanitizza_percorso_storage(nome_file):
+    """Converte il nome file in un percorso ASCII sicuro per Supabase Storage."""
     norm = unicodedata.normalize("NFKD", str(nome_file)).encode("ascii", "ignore").decode("ascii")
     norm = re.sub(r"[^A-Za-z0-9._-]+", "_", norm).strip("._")
     return norm or "file_elaborato.xlsx"
+
+
+def percorsi_checkpoint_job(job_id):
+    return (
+        f"{job_id}/_checkpoint_input.json",
+        f"{job_id}/_checkpoint_risultati.json",
+    )
 
 
 def supabase_upsert_record(record_dict, supa_url="", supa_key=""):
@@ -230,8 +227,8 @@ def supabase_upsert_record(record_dict, supa_url="", supa_key=""):
         return False, str(exc)
 
 
-def supabase_upload_excel(storage_path, excel_bytes, supa_url="", supa_key=""):
-    if not supa_url or not supa_key or not excel_bytes:
+def supabase_upload_bytes(storage_path, raw_bytes, content_type, supa_url="", supa_key="", timeout=45):
+    if not supa_url or not supa_key or not raw_bytes:
         return False, "Supabase non configurato o file vuoto"
     try:
         encoded = urllib.parse.quote(storage_path, safe="/")
@@ -240,12 +237,12 @@ def supabase_upload_excel(storage_path, excel_bytes, supa_url="", supa_key=""):
             headers=_supabase_headers(
                 supa_key,
                 {
-                    "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    "Content-Type": content_type,
                     "x-upsert": "true",
                 },
             ),
-            data=excel_bytes,
-            timeout=45,
+            data=raw_bytes,
+            timeout=timeout,
         )
         if resp.status_code in (200, 201):
             return True, ""
@@ -254,7 +251,7 @@ def supabase_upload_excel(storage_path, excel_bytes, supa_url="", supa_key=""):
         return False, str(exc)
 
 
-def supabase_download_excel(storage_path, supa_url="", supa_key=""):
+def supabase_download_bytes(storage_path, supa_url="", supa_key="", timeout=45):
     if not supa_url or not supa_key or not storage_path:
         return None, "Percorso mancante o Supabase non configurato"
     try:
@@ -262,13 +259,72 @@ def supabase_download_excel(storage_path, supa_url="", supa_key=""):
         resp = requests.get(
             f"{supa_url}/storage/v1/object/{SUPABASE_BUCKET}/{encoded}",
             headers=_supabase_headers(supa_key),
-            timeout=45,
+            timeout=timeout,
         )
         if resp.status_code == 200:
             return resp.content, ""
         return None, f"HTTP {resp.status_code}: {resp.text[:200]}"
     except Exception as exc:
         return None, str(exc)
+
+
+def supabase_upload_excel(storage_path, excel_bytes, supa_url="", supa_key=""):
+    return supabase_upload_bytes(
+        storage_path,
+        excel_bytes,
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        supa_url=supa_url,
+        supa_key=supa_key,
+        timeout=60,
+    )
+
+
+def supabase_download_excel(storage_path, supa_url="", supa_key=""):
+    return supabase_download_bytes(
+        storage_path, supa_url=supa_url, supa_key=supa_key, timeout=60
+    )
+
+
+def supabase_upload_json(storage_path, payload_obj, supa_url="", supa_key=""):
+    try:
+        raw = json.dumps(payload_obj, ensure_ascii=False).encode("utf-8")
+    except Exception as exc:
+        return False, str(exc)
+    return supabase_upload_bytes(
+        storage_path,
+        raw,
+        "application/json",
+        supa_url=supa_url,
+        supa_key=supa_key,
+        timeout=30,
+    )
+
+
+def supabase_download_json(storage_path, supa_url="", supa_key=""):
+    raw, err = supabase_download_bytes(
+        storage_path, supa_url=supa_url, supa_key=supa_key, timeout=30
+    )
+    if raw is None:
+        return None, err
+    try:
+        return json.loads(raw.decode("utf-8")), ""
+    except Exception as exc:
+        return None, str(exc)
+
+
+def supabase_elimina_file_storage(paths, supa_url="", supa_key=""):
+    prefixes = [p for p in (paths or []) if p]
+    if not supa_url or not supa_key or not prefixes:
+        return
+    try:
+        requests.delete(
+            f"{supa_url}/storage/v1/object/{SUPABASE_BUCKET}",
+            headers=_supabase_headers(supa_key, {"Content-Type": "application/json"}),
+            json={"prefixes": prefixes},
+            timeout=20,
+        )
+    except Exception:
+        pass
 
 
 def supabase_lista_storico(supa_url="", supa_key="", limit=50):
@@ -288,17 +344,32 @@ def supabase_lista_storico(supa_url="", supa_key="", limit=50):
         return [], str(exc)
 
 
+def supabase_lista_in_corso(supa_url="", supa_key="", limit=15):
+    if not supa_url or not supa_key:
+        return [], "Supabase non configurato"
+    try:
+        stato_enc = urllib.parse.quote("In corso")
+        resp = requests.get(
+            f"{supa_url}/rest/v1/{SUPABASE_TABLE}?select=*&stato=eq.{stato_enc}&order=created_at.desc&limit={int(limit)}",
+            headers=_supabase_headers(supa_key),
+            timeout=10,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            return (data if isinstance(data, list) else []), ""
+        return [], f"HTTP {resp.status_code}: {resp.text[:200]}"
+    except Exception as exc:
+        return [], str(exc)
+
+
 def supabase_elimina_ricerca(job_id, storage_path="", supa_url="", supa_key=""):
     if not supa_url or not supa_key:
         return False, "Supabase non configurato"
     try:
-        if storage_path:
-            requests.delete(
-                f"{supa_url}/storage/v1/object/{SUPABASE_BUCKET}",
-                headers=_supabase_headers(supa_key, {"Content-Type": "application/json"}),
-                json={"prefixes": [storage_path]},
-                timeout=20,
-            )
+        path_in, path_res = percorsi_checkpoint_job(job_id)
+        supabase_elimina_file_storage(
+            [storage_path, path_in, path_res], supa_url=supa_url, supa_key=supa_key
+        )
         resp = requests.delete(
             f"{supa_url}/rest/v1/{SUPABASE_TABLE}?id=eq.{urllib.parse.quote(str(job_id))}",
             headers=_supabase_headers(supa_key),
@@ -316,10 +387,16 @@ def supabase_elimina_ricerca(job_id, storage_path="", supa_url="", supa_key=""):
 # ==========================================
 @st.cache_resource
 def get_job_store():
+    """
+    Memoria condivisa sul server Streamlit: sopravvive alla chiusura accidentale
+    della scheda browser e permette di seguire PCF1, PCF2 e PCF3 in parallelo.
+    """
     return {
         "lock": threading.Lock(),
         "profili": {},
         "storico_locale": [],
+        "auto_resume_eseguito": False,
+        "auto_resume_log": [],
     }
 
 
@@ -333,6 +410,15 @@ def leggi_job_profilo(profilo):
 def profilo_in_esecuzione(profilo):
     job = leggi_job_profilo(profilo)
     return bool(job and job.get("stato") == "In corso")
+
+
+def job_attivo_in_memoria(job_id):
+    store = get_job_store()
+    with store["lock"]:
+        for job in store["profili"].values():
+            if job.get("job_id") == job_id and job.get("stato") == "In corso":
+                return True
+    return False
 
 
 def richiedi_stop_profilo(profilo):
@@ -397,7 +483,9 @@ def render_header():
 **PCF (Prospect Contact Finder)** è un'app pensata per aiutarti a trovare e aggiornare i contatti delle aziende partendo da un tuo file (Excel, `.ods`, `.csv`, ma anche un PDF o una foto), senza mai toccare o mettere a rischio i dati che hai già.
 
 ### Come funziona
-Carichi il tuo file e PCF fa subito una copia di sicurezza dei tuoi dati originali, così non perdi mai nulla. Poi guarda il nome dell'impresa e, se ci sono, anche **Partita IVA**, **Codice Fiscale** e **Sito Web** per centrare l'azienda giusta ed estrarre direttamente i recapiti pubblici.
+Carichi il tuo file e PCF fa subito una copia di sicurezza dei tuoi dati originali, così non perdi mai nulla. Poi guarda il nome dell'impresa e, se ci sono, anche **Partita IVA** e **Codice Fiscale** per essere sicuro di cercare proprio l'azienda giusta e non un'altra con lo stesso nome.
+
+Se un'impresa nel tuo file ha già **Email** e **Telefono (o Cellulare)**, PCF la **salta automaticamente** durante la ricerca (risparmiando tempo e chiamate API) e la riporta comunque intatta nel file Excel finale.
 
 Quando finisce, ti prepara un nuovo file Excel diviso in **due fogli**:
 - **Nel primo foglio** trovi i contatti principali: `Denominazione`, `P.IVA`, `C.F.`, `Email`, `Email nuova`, `Telefono`, `Telefono nuovo` e `Sito Web`.
@@ -407,18 +495,20 @@ Tutto quello che avevi già resta al suo posto in **nero**, mentre quello che tr
 - Se per un'azienda **non avevi** ancora email o telefono, il dato trovato viene messo direttamente nella colonna `Email` o `Telefono` (in rosso).
 - Se invece email o telefono **c'erano già**, quelli vecchi restano lì e i nuovi vengono messi accanto, in `Email nuova` o `Telefono nuovo` (sempre in rosso).
 
-### Ricerca in background e Storico permanente
-Le ricerche girano in **background** separatamente per **PCF1**, **PCF2** e **PCF3**: anche se chiudi la scheda per sbaglio, l'elaborazione continua sul server e salva automaticamente i risultati nello **Storico ricerche** su Supabase, da cui potrai rivederli e riscaricarli in qualsiasi momento.
+### Ricerca in background, Checkpoint e Auto-ripresa
+Le ricerche girano in **background** separatamente per **PCF1**, **PCF2** e **PCF3** e salvano automaticamente lo stato su Supabase ogni 25 righe. Se il server dovesse riavviarsi durante un'elaborazione lunga, appena la pagina si riconnette PCF **riavvia da solo la ricerca** esattamente dalla riga successiva fino a consegnarti il file intero nello **Storico ricerche**. Se invece fermi tu la ricerca manualmente, resta in pausa finché non clicchi **Riprendi** nello Storico.
 
 ### Cosa trova e quando lo trova
 L'app cerca di darti solo contatti affidabili: se non è sicura di un dato, preferisce lasciarlo vuoto piuttosto che inventarlo o mischiarlo.
 
-Per ogni azienda controlla prima i dati fiscali (se necessari), passa su **Google Maps** e scansiona subito il **sito ufficiale** (sia quello eventualmente già presente nel tuo file, sia quello trovato su Maps) per cercare email e recapiti.
+Per ogni azienda da completare controlla prima i dati fiscali (se ci sono P.IVA o C.F.) e passa su **Google Maps**, così raccoglie quasi sempre telefono, sito web, indirizzo e **media delle recensioni Google**, e dà un'occhiata al sito ufficiale dell'azienda per cercare email e recapiti.
 
-Appena trova tutti e tre i contatti principali (**Email, Telefono e Sito Web**), si ferma subito e passa all'azienda successiva. Se manca ancora almeno uno di questi tre, fa una ricerca mirata su **DuckDuckGo** (e, se attivo, un recupero su **Google Search**).
+Se da Google Maps e dal sito manca ancora qualcosa di importante (email, telefono o sito), allora fa una ricerca extra su **DuckDuckGo** (anche direttamente sul dominio del sito ufficiale e, se attivo, un recupero su **Google Search**) per provare a completare i contatti e, quando capita, recupera anche i link ai social o a PagineGialle/PagineBianche. Se invece i contatti principali sono già stati trovati, non perde tempo con ricerche in più.
 
 ### La tua privacy
-Le tue **email e numeri di telefono già salvati non vengono mai letti** dai motori di ricerca o dai servizi esterni durante la ricerca: l'app li nasconde prima di partire e li rimette a posto solo alla fine, via codice.
+I tuoi contatti già salvati **non vengono mai letti** dai motori di ricerca o dai servizi esterni durante la ricerca: l'app li nasconde prima di partire e li rimette a posto solo alla fine, via codice.
+
+L'intelligenza artificiale non legge mai i contatti già presenti nel tuo file: viene usata solo per leggere i nomi delle aziende da PDF/immagini e, se attivata, per fare una ricerca su Google Search usando esclusivamente denominazione, P.IVA/C.F. e località.
             """
         )
 
@@ -429,7 +519,7 @@ Per ottenere risultati precisi e veloci, ecco come strutturare al meglio il tuo 
 
 - **Intestazioni alla riga 1:** metti i nomi delle colonne direttamente sulla prima riga del primo foglio, senza titoli o righe vuote sopra.
 - **Colonna indispensabile:** `Denominazione` (oppure `Azienda` / `Ragione Sociale`).
-- **Colonne consigliate:** `P.IVA`, `C.F.`, `Città` (o `Comune`) e `Sito Web` aiutano PCF a centrare subito l'impresa esatta e a estrarre direttamente i contatti dal sito ufficiale. Se hai già `Email` o `Telefono`, lasciali pure: resteranno protetti e intatti.
+- **Colonne consigliate:** `P.IVA`, `C.F.` e `Città` (o `Comune`) aiutano PCF a centrare subito l'impresa esatta evitando omonimie. Se hai già `Email`, `Telefono`, `Cellulare` o `Sito Web`, lasciali pure: resteranno protetti e intatti (le righe con Email e Telefono/Cellulare già presenti verranno saltate automaticamente).
 - **Formato testo:** se puoi, imposta `P.IVA`, `C.F.` e `Telefono` come **Testo** per non perdere eventuali zeri iniziali.
 
 **Il tuo file è leggermente diverso? Nessun problema!**
@@ -453,6 +543,7 @@ PCF si adatta in automatico: riconosce i nomi di colonna più comuni anche se sc
 
 
 def carica_chiavi_profilo(nome_profilo):
+    """Legge la coppia di API Key (Maps + Gemini) dai Secrets di Streamlit Cloud."""
     chiave_maps_nome, chiave_gemini_nome = PROFILI_SECRETS[nome_profilo]
     try:
         maps_k = str(st.secrets.get(chiave_maps_nome, "") or "").strip()
@@ -460,6 +551,46 @@ def carica_chiavi_profilo(nome_profilo):
     except Exception:
         maps_k, gemini_k = "", ""
     return maps_k, gemini_k
+
+
+# ==========================================
+# DOWNLOAD HTML SICURO (ANTI-SATURAZIONE RAM)
+# ==========================================
+def scarica_html_sicuro(url, timeout=(4, 7), max_bytes=MAX_HTML_BYTES):
+    """
+    Scarica solo risposte testuali/HTML limitando la dimensione massima letta,
+    per impedire che pagine gigantesche o file binari saturino la RAM del server.
+    """
+    try:
+        with requests.get(
+            url,
+            headers=HEADERS,
+            timeout=timeout,
+            verify=False,
+            stream=True,
+        ) as resp:
+            if resp.status_code != 200:
+                return ""
+            ctype = str(resp.headers.get("Content-Type", "") or "").lower()
+            if ctype and not any(k in ctype for k in ("html", "text", "xml", "xhtml")):
+                return ""
+            chunks = []
+            letti = 0
+            for chunk in resp.iter_content(chunk_size=16384):
+                if not chunk:
+                    continue
+                chunks.append(chunk)
+                letti += len(chunk)
+                if letti >= max_bytes:
+                    break
+            raw = b"".join(chunks)[:max_bytes]
+            encoding = resp.encoding or "utf-8"
+            try:
+                return raw.decode(encoding, errors="ignore")
+            except Exception:
+                return raw.decode("utf-8", errors="ignore")
+    except Exception:
+        return ""
 
 
 # ==========================================
@@ -574,24 +705,9 @@ def valore_presente(val):
     except Exception:
         pass
     testo = str(val).strip()
-    if not testo or testo.lower() in {"nan", "none", "null", "n/a", "nd", "n.d.", "-", "/"}:
+    if not testo or testo.lower() in {"nan", "none", "null", "n/a", "nd", "n.d.", "-"}:
         return False
     return True
-
-
-def normalizza_sito_input(val):
-    if not valore_presente(val):
-        return ""
-    testo = str(val).strip()
-    for pezzo in re.split(r"[\s,;]+", testo):
-        u = pezzo.strip().strip(".,;()[]<>\"'")
-        if not u or "." not in u:
-            continue
-        if not u.startswith(("http://", "https://")):
-            u = "https://" + u
-        if sembra_sito_ufficiale(u):
-            return u
-    return ""
 
 
 def pulisci_nome_azienda(nome):
@@ -727,31 +843,6 @@ def radice_dominio(dominio):
         return ""
     parti = dominio.lower().replace("www.", "").split(".")
     return parti[-2] if len(parti) >= 2 else parti[0]
-
-
-def punteggio_somiglianza_dominio(url, nome_azienda):
-    """Restituisce un punteggio di priorità per ordinare i siti candidati trovati su DDG."""
-    dom = estrai_dominio(url)
-    rad = radice_dominio(dom)
-    if not dom:
-        return 0
-    nome_breve = estrai_nome_commerciale(nome_azienda)
-    nome_comp = re.sub(r"[^a-z0-9]", "", normalizza_sigle_nome(nome_breve))
-    rad_comp = re.sub(r"[^a-z0-9]", "", rad)
-    tokens = token_significativi_azienda(nome_breve) or token_significativi_azienda(nome_azienda)
-
-    score = 0
-    if len(nome_comp) >= 4 and rad_comp == nome_comp:
-        score += 10
-    elif len(nome_comp) >= 4 and (nome_comp in rad_comp or rad_comp in nome_comp):
-        score += 7
-    else:
-        for t in tokens:
-            if len(t) >= 3 and t in dom:
-                score += 3
-    if dom.endswith((".it", ".com", ".eu", ".io", ".tech", ".ai")):
-        score += 1
-    return score
 
 
 def is_email_pec(email_str):
@@ -925,7 +1016,7 @@ def normalizza_e_valida_telefono(raw_phone, piva_nota="", cf_noto="", da_google_
         return f"{cifre[:3]} {cifre[3:6]} {cifre[6:]}"
     elif cifre.startswith("0"):
         min_len = 8 if da_google_maps else 9
-        max_len = 11
+        max_len = 11 if da_google_maps else 10
         if not (min_len <= len(cifre) <= max_len) or cifre.startswith("00"):
             return ""
         return re.sub(r"\s+", " ", pulito) if da_google_maps else cifre
@@ -1031,7 +1122,7 @@ def sembra_sito_ufficiale(url):
     if not url or not str(url).startswith(("http://", "https://")):
         return False
     dom = estrai_dominio(url)
-    if not dom or "." not in dom:
+    if not dom:
         return False
     if any(dom.startswith(pref) for pref in PREFISSI_HOST_DIRECTORY):
         return False
@@ -1162,8 +1253,8 @@ def formatta_tempo(secondi):
     return f"{sec}s"
 
 
-def ddg_cerca_con_retry(query, max_results=12):
-    for tentativo in range(2):
+def ddg_cerca_con_retry(query, max_results=6):
+    for tentativo in range(3):
         try:
             with DDGS() as ddgs:
                 items = list(ddgs.text(query, region="it-it", max_results=max_results))
@@ -1171,8 +1262,8 @@ def ddg_cerca_con_retry(query, max_results=12):
                     return items
         except Exception:
             pass
-        if tentativo == 0:
-            time.sleep(0.6)
+        if tentativo < 2:
+            time.sleep(1.0 * (tentativo + 1))
     return []
 
 
@@ -1187,6 +1278,18 @@ def rileva_colonne_tabella(df):
             if any(pk in cl for pk in parole_chiave):
                 return c
         return None
+
+    def trova_tutte_colonne(parole_chiave, esclusioni=(), regex_extra=None):
+        trovate = []
+        for c in colonne:
+            cl = str(c).strip().lower()
+            if any(ex in cl for ex in esclusioni):
+                continue
+            match_pk = any(pk in cl for pk in parole_chiave)
+            match_re = bool(regex_extra and re.search(regex_extra, cl))
+            if match_pk or match_re:
+                trovate.append(c)
+        return trovate
 
     col_azienda = (
         "Denominazione"
@@ -1205,15 +1308,29 @@ def rileva_colonne_tabella(df):
         esclusioni=["maps"],
     ) or trova_colonna(["sede", "provincia"], esclusioni=["maps"])
 
-    col_email = trova_colonna(
+    colonne_email = trova_tutte_colonne(
         ["email", "e-mail", "mail"],
         esclusioni=["nuov", "trovat", "web", "pec"],
-    ) or trova_colonna(["pec"], esclusioni=["nuov", "trovat", "web"])
-
-    col_telefono = trova_colonna(
-        ["telefono", "telefon", "tel", "cellulare", "cell", "phone", "fisso", "mobile"],
-        esclusioni=["nuov", "trovat", "maps", "web"],
     )
+    if not colonne_email:
+        colonne_email = trova_tutte_colonne(["pec"], esclusioni=["nuov", "trovat", "web"])
+    col_email = colonne_email[0] if colonne_email else None
+
+    esclusioni_tel = ["nuov", "trovat", "maps", "web"]
+    colonne_telefono = trova_tutte_colonne(
+        ["telefono", "telefon", "cellulare", "phone", "fisso", "mobile"],
+        esclusioni=esclusioni_tel,
+        regex_extra=r"(?<![a-z])(?:tel|cell)(?![a-z])",
+    )
+    col_telefono = colonne_telefono[0] if colonne_telefono else None
+
+    colonne_cellulare = trova_tutte_colonne(
+        ["cellulare", "mobile"],
+        esclusioni=esclusioni_tel,
+        regex_extra=r"(?<![a-z])cell(?![a-z])",
+    )
+    col_cellulare = next((c for c in colonne_cellulare if c != col_telefono), None)
+
     col_sito = trova_colonna(
         ["sito", "web", "website", "url", "dominio"],
         esclusioni=["nuov", "trovat", "query"],
@@ -1231,11 +1348,34 @@ def rileva_colonne_tabella(df):
         "azienda": col_azienda,
         "localita": col_localita,
         "email": col_email,
+        "colonne_email": colonne_email,
         "telefono": col_telefono,
+        "cellulare": col_cellulare,
+        "colonne_telefono": colonne_telefono,
         "sito": col_sito,
         "piva": col_piva,
         "cf": col_cf,
     }
+
+
+def riga_gia_completa(row, cols_map):
+    """
+    Restituisce True se l'impresa nel file originale ha già:
+    - Email
+    - Telefono oppure Cellulare
+    (Il Sito Web non è obbligatorio per saltare la riga.)
+    """
+    colonne_email = cols_map.get("colonne_email") or (
+        [cols_map["email"]] if cols_map.get("email") else []
+    )
+    colonne_tel = cols_map.get("colonne_telefono") or (
+        [cols_map["telefono"]] if cols_map.get("telefono") else []
+    )
+
+    ha_email = any(valore_presente(row[c]) for c in colonne_email if c in row.index)
+    ha_tel_o_cell = any(valore_presente(row[c]) for c in colonne_tel if c in row.index)
+
+    return ha_email and ha_tel_o_cell
 
 
 def formatta_foglio_excel(ws, celle_rosse=None):
@@ -1243,6 +1383,10 @@ def formatta_foglio_excel(ws, celle_rosse=None):
     larghezze_colonne = {}
     max_width_cap = 55
     min_width = 14
+
+    font_header = Font(bold=True)
+    font_rosso = Font(color="FF0000")
+    align_std = Alignment(wrap_text=True, vertical="center", horizontal="left")
 
     for col_idx, col_cells in enumerate(ws.columns, start=1):
         max_len = 0
@@ -1252,15 +1396,11 @@ def formatta_foglio_excel(ws, celle_rosse=None):
             if lunghezza_riga > max_len:
                 max_len = lunghezza_riga
 
-            cell.alignment = Alignment(
-                wrap_text=True,
-                vertical="center",
-                horizontal="left",
-            )
+            cell.alignment = align_std
             if row_idx == 1:
-                cell.font = Font(bold=True)
+                cell.font = font_header
             elif (row_idx, col_idx) in celle_rosse:
-                cell.font = Font(color="FF0000")
+                cell.font = font_rosso
 
         larghezza = min(max(max_len + 4, min_width), max_width_cap)
         col_letter = get_column_letter(col_idx)
@@ -1286,9 +1426,9 @@ def formatta_foglio_excel(ws, celle_rosse=None):
 
 # ==========================================
 # STEP 1 MECCANICO (SENZA AI):
-# BACKUP INTATTO + COPIA DI LAVORO OSCURATA (EMAIL E TELEFONO)
+# BACKUP INTATTO + FILTRO GIÀ COMPLETE + COPIA DI LAVORO OSCURATA
 # ==========================================
-def prepara_backup_e_copia_oscurata(df_originale, cols_map):
+def prepara_backup_e_copia_oscurata(df_originale, cols_map, id_righe_saltate_forzate=None):
     df_backup = df_originale.copy(deep=True).reset_index(drop=True)
 
     col_email = cols_map["email"]
@@ -1297,31 +1437,50 @@ def prepara_backup_e_copia_oscurata(df_originale, cols_map):
     col_piva = cols_map["piva"]
     col_cf = cols_map["cf"]
 
-    # Cancella meccanicamente Email e Telefono originali prima della ricerca
-    df_lavoro = df_backup.copy(deep=True)
-    for col_sensibile in [col_email, col_tel]:
-        if col_sensibile and col_sensibile in df_lavoro.columns:
-            df_lavoro[col_sensibile] = ""
+    if id_righe_saltate_forzate is not None:
+        id_righe_saltate = {int(i) for i in id_righe_saltate_forzate}
+    else:
+        id_righe_saltate = set()
 
     pive_norm = []
     cfs_norm = []
-    siti_norm = []
-    for _, row in df_backup.iterrows():
+    for idx, row in df_backup.iterrows():
+        if id_righe_saltate_forzate is None and riga_gia_completa(row, cols_map):
+            id_righe_saltate.add(idx)
+
         piva_val = normalizza_piva_input(row[col_piva]) if col_piva else ""
         cf_val = normalizza_cf_input(row[col_cf]) if col_cf else ""
-        sito_val = normalizza_sito_input(row[col_sito]) if col_sito else ""
         if not piva_val and cf_val and valida_piva(cf_val):
             piva_val = cf_val
         pive_norm.append(piva_val)
         cfs_norm.append(cf_val)
-        siti_norm.append(sito_val)
+
+    # Cancella meccanicamente TUTTI i contatti originali prima della ricerca
+    df_lavoro = df_backup.copy(deep=True)
+    colonne_sensibili = set()
+    for c in [col_email, col_tel, col_sito]:
+        if c:
+            colonne_sensibili.add(c)
+    for c in cols_map.get("colonne_email", []):
+        colonne_sensibili.add(c)
+    for c in cols_map.get("colonne_telefono", []):
+        colonne_sensibili.add(c)
+
+    for col_sensibile in colonne_sensibili:
+        if col_sensibile in df_lavoro.columns:
+            df_lavoro[col_sensibile] = ""
 
     df_lavoro["_id_riga_backup"] = list(range(len(df_backup)))
     df_lavoro["_piva_input_norm"] = pive_norm
     df_lavoro["_cf_input_norm"] = cfs_norm
-    df_lavoro["_sito_input_norm"] = siti_norm
 
-    return df_backup, df_lavoro
+    # Esclude dalla ricerca le imprese già complete (restano intatte in df_backup)
+    if id_righe_saltate:
+        df_lavoro = df_lavoro[
+            ~df_lavoro["_id_riga_backup"].isin(id_righe_saltate)
+        ].reset_index(drop=True)
+
+    return df_backup, df_lavoro, id_righe_saltate
 
 
 # ==========================================
@@ -1365,7 +1524,6 @@ def cerca_su_ufficio_camerale(
     piva_nota="",
     cf_noto="",
 ):
-    sess = get_http_session()
     nome_breve = estrai_nome_commerciale(nome_azienda)
     ha_chiave_nota = bool(piva_nota or cf_noto)
 
@@ -1397,20 +1555,21 @@ def cerca_su_ufficio_camerale(
             testo_completo = snippet
             titolo_pag = titolo_item
 
-            try:
-                resp = sess.get(link, timeout=(3, 5), verify=False)
-                if resp.status_code == 200:
-                    soup = BeautifulSoup(resp.text, "html.parser")
+            html_pag = scarica_html_sicuro(link, timeout=(4, 6))
+            if html_pag:
+                try:
+                    soup = BeautifulSoup(html_pag, "html.parser")
                     if soup.title and soup.title.string:
                         titolo_pag = soup.title.string
                     pulisci_soup_portale(soup)
                     testo_pagina = soup.get_text(" ")
+                    soup.decompose()
                     testo_completo = snippet + " " + testo_pagina
                     p_pag, c_pag = estrai_dati_fiscali_da_testo(testo_pagina)
                     pive_trovate.extend(p_pag)
                     cf_trovati.extend(c_pag)
-            except Exception:
-                pass
+                except Exception:
+                    pass
 
             match_fisc = testo_contiene_chiave_fiscale(
                 link + " " + testo_completo, piva_nota, cf_noto
@@ -1507,7 +1666,7 @@ def cerca_su_google_places(
     cap_hint="",
     persona_senza_sede=False,
 ):
-    sess = get_http_session()
+    """Restituisce (lista_risultati, eventuale_messaggio_errore) — 100% thread-safe."""
     url = "https://places.googleapis.com/v1/places:searchText"
     headers = {
         "Content-Type": "application/json",
@@ -1552,7 +1711,7 @@ def cerca_su_google_places(
         payload = {"textQuery": query, "maxResultCount": 5}
 
         try:
-            response = sess.post(url, json=payload, headers=headers, timeout=8)
+            response = requests.post(url, json=payload, headers=headers, timeout=10)
             data = response.json()
 
             if "error" in data:
@@ -1662,7 +1821,7 @@ def cerca_su_google_places(
 
 
 # ==========================================
-# FALLBACK MIRATO SUL DOMINIO UFFICIALE (ANCHE "@dominio" ESTERNO)
+# FALLBACK MIRATO SUL DOMINIO UFFICIALE
 # ==========================================
 def cerca_contatti_su_dominio_ddg(dominio, piva_nota="", cf_noto=""):
     if not dominio:
@@ -1675,37 +1834,31 @@ def cerca_contatti_su_dominio_ddg(dominio, piva_nota="", cf_noto=""):
 
     queries = [
         f"site:{dominio} email OR contatti OR mail OR privacy",
-        f'"@{dominio}"',
+        f'site:{dominio} "@"',
     ]
 
     for q_idx, q in enumerate(queries):
-        items = ddg_cerca_con_retry(q, max_results=8)
+        items = ddg_cerca_con_retry(q, max_results=6)
         for item in items:
             link = item.get("href", "")
-            snippet = item.get("title", "") + " " + item.get("body", "")
-            if q_idx == 0 and estrai_dominio(link) != dominio:
+            if estrai_dominio(link) != dominio:
                 continue
-
+            snippet = item.get("title", "") + " " + item.get("body", "")
             em_s, tel_s = estrai_contatti_da_testo_sicuri(
                 snippet, piva_nota=piva_nota, cf_noto=cf_noto
             )
-            if q_idx == 1:
-                em_s = [e for e in em_s if e.endswith(f"@{dominio}")]
-                tel_s = []
-
             emails.extend(em_s)
             telefoni.extend(tel_s)
 
-            if q_idx == 0:
-                p_s, _ = estrai_dati_fiscali_da_testo(snippet)
-                pive.extend(p_s)
-                if testo_contiene_chiave_fiscale(snippet, piva_nota, cf_noto):
-                    match_fiscale = True
+            p_s, _ = estrai_dati_fiscali_da_testo(snippet)
+            pive.extend(p_s)
+            if testo_contiene_chiave_fiscale(snippet, piva_nota, cf_noto):
+                match_fiscale = True
 
         if emails:
             break
         if q_idx == 0:
-            time.sleep(0.25)
+            time.sleep(0.4)
 
     radice = radice_dominio(dominio)
     emails_uniche = list(dict.fromkeys(emails))
@@ -1735,12 +1888,10 @@ def estrai_dati_da_sito(
     piva_nota="",
     cf_noto="",
     da_google_maps=False,
-    da_input_utente=False,
 ):
     if not sembra_sito_ufficiale(url_sito):
         return False, "", "", "", [], [], False, False, {}
 
-    sess = get_http_session()
     dominio_base = estrai_dominio(url_sito)
     radice_dom = radice_dominio(dominio_base)
 
@@ -1772,18 +1923,19 @@ def estrai_dati_da_sito(
                 tel_visti.add(k)
                 telefoni_trovati.append(val)
 
-    def scansiona_pagina(target_url):
+    def scansiona_pagina(target_url, raccogli_link_interni=False):
         nonlocal match_fiscale
         url_norm = target_url.rstrip("/")
         if url_norm in url_scansionati:
-            return None
+            return False, []
         url_scansionati.add(url_norm)
-        try:
-            resp = sess.get(target_url, timeout=(3, 6), verify=False)
-            if resp.status_code != 200:
-                return None
+        html_txt = scarica_html_sicuro(target_url, timeout=(5, 9))
+        if not html_txt:
+            return False, []
 
-            soup = BeautifulSoup(resp.text, "html.parser")
+        links_interni = []
+        try:
+            soup = BeautifulSoup(html_txt, "html.parser")
             if soup.title and soup.title.string:
                 titoli_pagine.append(soup.title.string.strip().lower())
 
@@ -1825,9 +1977,12 @@ def estrai_dati_da_sito(
                     socials_sito["LinkedIn"] = href
                 elif "tiktok.com/" in href_low and "TikTok" not in socials_sito:
                     socials_sito["TikTok"] = href
+                elif raccogli_link_interni:
+                    links_interni.append((href, a.get_text(" ", strip=True).lower()))
 
             testo = soup.get_text(" ")
-            testo_cumulato.append(testo)
+            soup.decompose()
+            testo_cumulato.append(testo[:50000])
 
             em_t, tel_t = estrai_contatti_da_testo_sicuri(
                 testo, piva_nota=piva_nota, cf_noto=cf_noto
@@ -1845,13 +2000,13 @@ def estrai_dati_da_sito(
                 piva_nota and piva_nota in pive_ld
             ):
                 match_fiscale = True
-            return soup
+            return True, links_interni
         except Exception:
-            return None
+            return False, []
 
-    soup_home = scansiona_pagina(url_sito)
+    home_ok, links_home = scansiona_pagina(url_sito, raccogli_link_interni=True)
 
-    if soup_home is None:
+    if not home_ok:
         nome_breve = estrai_nome_commerciale(nome_azienda)
         tokens_az = token_significativi_azienda(nome_breve) or token_significativi_azienda(nome_azienda)
         nome_compatto = re.sub(r"[^a-z0-9]", "", normalizza_sigle_nome(nome_breve))
@@ -1860,36 +2015,31 @@ def estrai_dati_da_sito(
             (len(nome_compatto) >= 4 and (nome_compatto in dom_compatto or dom_compatto in nome_compatto))
             or any(t in dominio_base for t in tokens_az if len(t) >= 3)
         )
-        if da_input_utente or da_google_maps or match_dom:
+        if da_google_maps or match_dom:
             em_d, tel_d, p_d, mf_d = cerca_contatti_su_dominio_ddg(
                 dominio_base, piva_nota=piva_nota, cf_noto=cf_noto
             )
             piva_d = seleziona_migliore(p_d)
-            if not da_input_utente and piva_nota and piva_d and piva_d != piva_nota and not mf_d:
+            if piva_nota and piva_d and piva_d != piva_nota and not mf_d:
                 return False, "", "", "", [], [], False, True, {}
-            if da_input_utente or mf_d or da_google_maps or (match_dom and (em_d or tel_d)):
-                if da_input_utente:
-                    motivo_d = (
-                        "Alta (Sito da file utente + P.IVA/CF via Web)"
-                        if mf_d
-                        else "Alta (Sito da file utente + Dominio indicizzato)"
-                    )
-                else:
-                    motivo_d = (
-                        "Alta (Dominio verificato P.IVA/CF via Web)"
-                        if mf_d
-                        else "Alta (Google Maps + Dominio indicizzato)"
-                    )
+            if mf_d or da_google_maps or (match_dom and (em_d or tel_d)):
+                motivo_d = (
+                    "Alta (Dominio verificato P.IVA/CF via Web)"
+                    if mf_d
+                    else "Alta (Google Maps + Dominio indicizzato)"
+                )
                 return True, motivo_d, em_d, tel_d, p_d, [], mf_d, False, {}
         return False, "", "", "", [], [], False, False, {}
 
-    if not da_input_utente and len(set(pive_trovate)) >= 4 and not match_fiscale:
+    if len(set(pive_trovate)) >= 4 and not match_fiscale:
         return False, "", "", "", [], [], False, False, {}
 
-    # Se abbiamo già trovato sia Email che Telefono in homepage, ci fermiamo subito
-    serve_esplorare = len(emails_trovate) == 0 or len(telefoni_trovati) == 0
-
-    if serve_esplorare:
+    if (
+        len(emails_trovate) == 0
+        or len(telefoni_trovati) == 0
+        or len(pive_trovate) == 0
+        or (bool(piva_nota or cf_noto) and not match_fiscale)
+    ):
         pagine_da_visitare = []
         viste_pag = set()
         parole_contatti = [
@@ -1908,11 +2058,10 @@ def estrai_dati_da_sito(
             "note legali",
             "cookie",
         ]
-        for a in soup_home.find_all("a", href=True):
-            href_low = a["href"].lower()
-            testo_link = a.get_text(" ", strip=True).lower()
+        for href_raw, testo_link in links_home:
+            href_low = href_raw.lower()
             if any(p in href_low or p in testo_link for p in parole_contatti):
-                link_completo = urljoin(url_sito, a["href"])
+                link_completo = urljoin(url_sito, href_raw)
                 if estrai_dominio(link_completo) == dominio_base and link_completo not in viste_pag:
                     viste_pag.add(link_completo)
                     if "contatt" in href_low or "contatt" in testo_link or "contact" in href_low:
@@ -1920,30 +2069,33 @@ def estrai_dati_da_sito(
                     else:
                         pagine_da_visitare.append(link_completo)
 
-        for link in pagine_da_visitare[:5]:
+        for link in pagine_da_visitare[:6]:
             scansiona_pagina(link)
-            if len(emails_trovate) > 0 and len(telefoni_trovati) > 0:
+            if (
+                len(emails_trovate) > 1
+                and len(telefoni_trovati) > 0
+                and (match_fiscale or len(pive_trovate) > 0)
+            ):
                 break
 
         if len(emails_trovate) == 0:
             parsed_root = urllib.parse.urlparse(url_sito)
             base_origin = f"{parsed_root.scheme}://{parsed_root.netloc}"
-            for path_std in ["/contatti/", "/contatti", "/contact/", "/contact", "/privacy-policy/"]:
+            for path_std in ["/contatti/", "/contatti", "/contact/", "/contact", "/privacy/", "/privacy-policy/"]:
                 scansiona_pagina(base_origin + path_std)
-                if len(emails_trovate) > 0 and len(telefoni_trovati) > 0:
+                if len(emails_trovate) > 0:
                     break
 
-    if not da_input_utente and len(set(pive_trovate)) >= 5 and not match_fiscale:
+    if len(set(pive_trovate)) >= 5 and not match_fiscale:
         return False, "", "", "", [], [], False, False, {}
 
     piva_sito = seleziona_migliore(pive_trovate)
-    if not da_input_utente and piva_nota and piva_sito and piva_sito != piva_nota and not match_fiscale:
+    if piva_nota and piva_sito and piva_sito != piva_nota and not match_fiscale:
         return False, "", "", "", [], [], False, True, {}
 
     cf_sito_alpha = [c for c in cf_trovati if is_cf_persona_fisica(c)]
     if (
-        not da_input_utente
-        and cf_noto
+        cf_noto
         and is_cf_persona_fisica(cf_noto)
         and cf_sito_alpha
         and cf_noto not in cf_sito_alpha
@@ -1991,14 +2143,7 @@ def estrai_dati_da_sito(
 
     verificato = False
     motivo = ""
-    if da_input_utente:
-        verificato = True
-        motivo = (
-            "Alta (Sito fornito nel file + P.IVA/CF)"
-            if match_fiscale
-            else "Alta (Sito fornito nel file)"
-        )
-    elif match_fiscale:
+    if match_fiscale:
         verificato = True
         motivo = "Alta (Sito verificato con P.IVA/CF)"
     elif da_google_maps and (match_dominio or match_titolo or match_testo_nome):
@@ -2032,11 +2177,7 @@ def estrai_dati_da_sito(
         pive_trovate.extend(p_d)
         if mf_d:
             match_fiscale = True
-            motivo = (
-                "Alta (Sito fornito nel file + P.IVA/CF)"
-                if da_input_utente
-                else "Alta (Sito verificato con P.IVA/CF)"
-            )
+            motivo = "Alta (Sito verificato con P.IVA/CF)"
 
     emails_ordinate = sorted(
         emails_trovate,
@@ -2068,7 +2209,6 @@ def estrai_dati_da_sito(
 def visita_scheda_terza_verificata(
     url, nome_azienda, citta="", cap="", piva_nota="", cf_noto=""
 ):
-    sess = get_http_session()
     url_low = url.lower()
     if any(x in url_low for x in ["/ricerca/", "/cerca/", "/elenco/", "search?"]):
         return [], [], [], []
@@ -2083,12 +2223,12 @@ def visita_scheda_terza_verificata(
     ):
         return [], [], [], []
 
-    try:
-        resp = sess.get(url, timeout=(3, 5), verify=False)
-        if resp.status_code != 200:
-            return [], [], [], []
+    html_txt = scarica_html_sicuro(url, timeout=(4, 6))
+    if not html_txt:
+        return [], [], [], []
 
-        soup = BeautifulSoup(resp.text, "html.parser")
+    try:
+        soup = BeautifulSoup(html_txt, "html.parser")
         titolo = soup.title.string.lower() if soup.title and soup.title.string else ""
         pulisci_soup_portale(soup)
         testo = soup.get_text(" ")
@@ -2098,14 +2238,17 @@ def visita_scheda_terza_verificata(
 
         piva_pag = seleziona_migliore(pive)
         if piva_nota and piva_pag and piva_pag != piva_nota and not match_fisc:
+            soup.decompose()
             return [], [], [], []
         if len(set(pive)) >= 4 and not match_fisc:
+            soup.decompose()
             return [], [], [], []
 
         match_nome = nomi_corrispondono_stretto(nome_azienda, titolo)
         match_geo = calcola_concordanza_indirizzo(testo, cap=cap, citta=citta) >= 2
 
         if not (match_fisc or (match_nome and match_geo)):
+            soup.decompose()
             return [], [], [], []
 
         emails, telefoni = estrai_contatti_da_testo_sicuri(
@@ -2135,6 +2278,8 @@ def visita_scheda_terza_verificata(
                         tel_set.add(k)
                         telefoni.append(tel)
 
+        soup.decompose()
+
         if len(telefoni) > 3:
             telefoni = []
         if len(emails) > 3:
@@ -2155,27 +2300,18 @@ def cerca_su_duckduckgo_web(
     dominio_verificato="",
 ):
     nome_breve = estrai_nome_commerciale(nome_azienda)
-    varianti = genera_varianti_nome_ricerca(nome_azienda)
-    nome_q = varianti[0] if varianti else nome_breve
     tokens_az = token_significativi_azienda(nome_breve) or token_significativi_azienda(nome_azienda)
 
     queries = []
     if piva_nota:
-        queries.append(f'"{piva_nota}" {DDG_ESCLUSIONI_DIRECTORY}')
+        queries.append(f'"{piva_nota}"')
     elif cf_noto:
-        queries.append(f'"{cf_noto}" {nome_breve} {DDG_ESCLUSIONI_DIRECTORY}'.strip())
+        queries.append(f'"{cf_noto}" {nome_breve}'.strip())
 
     query_base = (
-        f'"{nome_q}" {localita} Italia {DDG_ESCLUSIONI_DIRECTORY}'
-        if localita
-        else f'"{nome_q}" Italia {DDG_ESCLUSIONI_DIRECTORY}'
+        f"{nome_breve} {localita} Italia" if localita else f"{nome_breve} Italia"
     )
     queries.append(query_base)
-
-    query_contatti = (
-        f'"{nome_breve}" (contatti OR email OR "sito ufficiale") {localita} {DDG_ESCLUSIONI_DIRECTORY}'.strip()
-    )
-    queries.append(query_contatti)
 
     risultato = {
         "Query_Web_Usata": " || ".join(queries),
@@ -2201,7 +2337,7 @@ def cerca_su_duckduckgo_web(
     siti_radice_visti = set()
 
     for q_idx, query in enumerate(queries):
-        items = ddg_cerca_con_retry(query, max_results=12)
+        items = ddg_cerca_con_retry(query, max_results=8)
         for item in items:
             link = item.get("href", "")
             if not link or link in link_visitati:
@@ -2261,24 +2397,25 @@ def cerca_su_duckduckgo_web(
                 root_url = f"{parsed.scheme}://{parsed.netloc}"
                 if root_url not in siti_radice_visti:
                     siti_radice_visti.add(root_url)
-                    somiglianza = punteggio_somiglianza_dominio(root_url, nome_azienda)
-                    bonus_fisc = 5 if (q_idx == 0 and (piva_nota or cf_noto)) else 0
-                    candidati_sito.append((-(somiglianza + bonus_fisc), root_url))
+                    candidati_sito.append(
+                        (0 if q_idx == 0 and (piva_nota or cf_noto) else 1, root_url)
+                    )
             else:
                 if len(altri_link) < 3 and (match_fisc_snip or match_nome_snip):
                     altri_link.append(link)
 
-        ha_buon_sito = bool(dominio_verificato) or any(s <= -7 for s, _ in candidati_sito)
-        if emails_totali and telefoni_totali and ha_buon_sito:
+        if (
+            q_idx == 0
+            and len(queries) > 1
+            and (emails_totali and telefoni_totali and (candidati_sito or dominio_verificato))
+        ):
             break
-        if q_idx == 1 and (emails_totali or telefoni_totali) and ha_buon_sito:
-            break
-        if q_idx < len(queries) - 1:
-            time.sleep(0.25)
+        if q_idx == 0 and len(queries) > 1:
+            time.sleep(0.5)
 
     if cerca_sito_ufficiale and candidati_sito:
         candidati_sito.sort(key=lambda x: x[0])
-        for _, root_url in candidati_sito[:4]:
+        for _, root_url in candidati_sito[:3]:
             (
                 verificato,
                 motivo,
@@ -2369,7 +2506,7 @@ def cerca_con_gemini_google_search(
 
     nome_breve = estrai_nome_commerciale(nome_azienda)
     riga_sito = (
-        f"- Sito ufficiale già noto: {sito_noto} (cerca email e telefono soprattutto su questo sito e nella sua pagina Contatti)\n"
+        f"- Sito ufficiale già individuato su Maps: {sito_noto} (cerca email e telefono soprattutto su questo sito e nella sua pagina Contatti)\n"
         if sito_noto
         else ""
     )
@@ -2507,7 +2644,7 @@ def cerca_piva_cf_fallback(
 
     miglior_candidato = None
 
-    for q_idx, query in enumerate(queries):
+    for query in queries:
         items = ddg_cerca_con_retry(query, max_results=5)
         for item in items:
             link = item.get("href", "")
@@ -2549,8 +2686,7 @@ def cerca_piva_cf_fallback(
 
         if miglior_candidato is not None and miglior_candidato[0] >= 12:
             break
-        if q_idx < len(queries) - 1:
-            time.sleep(0.25)
+        time.sleep(0.4)
 
     if miglior_candidato is not None:
         return miglior_candidato[1], miglior_candidato[2]
@@ -2562,12 +2698,14 @@ def cerca_piva_cf_fallback(
 # CONTROLLO ANTI-DUPLICATO + RIALLINEAMENTO IN 2 FOGLI + ROSSO
 # ==========================================
 def pulisci_duplicati_trasversali(risultati_primari_per_id, df_backup, cols_map):
-    risultati_copia = {k: dict(v) for k, v in risultati_primari_per_id.items()}
+    risultati_copia = {int(k): dict(v) for k, v in risultati_primari_per_id.items()}
     col_cf_orig = cols_map["cf"]
     col_piva_orig = cols_map["piva"]
 
     piva_to_cfs = {}
     for idx, res in risultati_copia.items():
+        if idx >= len(df_backup):
+            continue
         piva_orig_ok = col_piva_orig and valore_presente(df_backup.iloc[idx][col_piva_orig])
         if piva_orig_ok:
             continue
@@ -2584,6 +2722,8 @@ def pulisci_duplicati_trasversali(risultati_primari_per_id, df_backup, cols_map)
     pive_sospette = {p for p, cfs in piva_to_cfs.items() if len(cfs) > 1}
     if pive_sospette:
         for idx, res in risultati_copia.items():
+            if idx >= len(df_backup):
+                continue
             if res.get("P.IVA_Trovata") in pive_sospette:
                 cf_orig = (
                     normalizza_cf_input(df_backup.iloc[idx][col_cf_orig])
@@ -2626,7 +2766,13 @@ def pulisci_duplicati_trasversali(risultati_primari_per_id, df_backup, cols_map)
     return risultati_copia
 
 
-def riallinea_e_crea_excel_2_fogli(df_backup, risultati_primari_per_id, cols_map):
+def riallinea_e_crea_excel_2_fogli(
+    df_backup,
+    risultati_primari_per_id,
+    cols_map,
+    id_righe_saltate=None,
+):
+    id_righe_saltate = set(id_righe_saltate or ())
     risultati_puliti = pulisci_duplicati_trasversali(
         risultati_primari_per_id, df_backup, cols_map
     )
@@ -2726,7 +2872,8 @@ def riallinea_e_crea_excel_2_fogli(df_backup, risultati_primari_per_id, cols_map
     for idx in range(len(df_backup)):
         excel_row = idx + 2
         row_bkp = df_backup.iloc[idx]
-        res = risultati_puliti.get(idx, {})
+        riga_saltata = idx in id_righe_saltate
+        res = {} if riga_saltata else risultati_puliti.get(idx, {})
 
         denom_val = (
             str(row_bkp[col_az_orig]).strip()
@@ -2802,7 +2949,7 @@ def riallinea_e_crea_excel_2_fogli(df_backup, risultati_primari_per_id, cols_map
         sito_extra_f2 = ""
         if sito_orig_ok:
             sito_val = str(row_bkp[col_sito_orig]).strip()
-            if valore_presente(sito_trovato) and estrai_dominio(sito_trovato) != estrai_dominio(sito_val):
+            if valore_presente(sito_trovato):
                 sito_extra_f2 = sito_trovato
                 nuovi_siti_count += 1
         else:
@@ -2839,12 +2986,18 @@ def riallinea_e_crea_excel_2_fogli(df_backup, risultati_primari_per_id, cols_map
             riga_f2[col_alt] = "" if not valore_presente(val_alt) else str(val_alt).strip()
 
         for chiave_src, nome_dest in mappa_col_arricchimento:
-            if chiave_src == "Sito_Web_Nuovo_Extra":
+            if riga_saltata:
+                val_dest = (
+                    "Saltata (email e telefono già presenti)"
+                    if chiave_src == "Esito_Verifica"
+                    else ""
+                )
+            elif chiave_src == "Sito_Web_Nuovo_Extra":
                 val_dest = sito_extra_f2
             else:
                 val_dest = res.get(chiave_src, "")
             riga_f2[nome_dest] = val_dest
-            if valore_presente(val_dest):
+            if not riga_saltata and valore_presente(val_dest):
                 celle_rosse_f2.add((excel_row, col_idx_f2[nome_dest]))
 
         righe_f2.append(riga_f2)
@@ -2872,12 +3025,13 @@ def riallinea_e_crea_excel_2_fogli(df_backup, risultati_primari_per_id, cols_map
         "nuovi_telefoni": nuovi_tel_count,
         "nuovi_siti": nuovi_siti_count,
         "recensioni_google": recensioni_trovate_count,
+        "righe_saltate": len(id_righe_saltate),
     }
     return df_foglio1, df_foglio2, output_buffer.getvalue(), stats
 
 
 # ==========================================
-# WORKER IN BACKGROUND (SOPRAVVIVE ALLA CHIUSURA DELLA SCHEDA)
+# WORKER IN BACKGROUND (ANTI-CRASH + CHECKPOINT LEGGERO + AUTO-RIPRESA)
 # ==========================================
 def esegui_ricerca_background(
     store,
@@ -2888,6 +3042,7 @@ def esegui_ricerca_background(
     storage_path,
     df_backup,
     df_lavoro,
+    id_righe_saltate,
     cols_map,
     places_api_key,
     gemini_api_key,
@@ -2895,17 +3050,40 @@ def esegui_ricerca_background(
     supa_url,
     supa_key,
     stop_event,
+    risultati_iniziali=None,
+    created_at_originale="",
+    storage_path_excel_esistente="",
+    stats_iniziali=None,
+    is_resume=False,
 ):
     col_azienda = cols_map["azienda"]
     col_localita = cols_map["localita"]
     totale_da_elaborare = len(df_lavoro)
-    risultati_primari_per_id = {}
+    totale_saltate = len(id_righe_saltate or ())
+    risultati_primari_per_id = {
+        int(k): dict(v) for k, v in (risultati_iniziali or {}).items()
+    }
+    righe_gia_fatte_inizio = len(risultati_primari_per_id)
+    righe_completate = righe_gia_fatte_inizio
+    ultimo_storage_path_excel = storage_path_excel_esistente or ""
+    path_chk_input, path_chk_risultati = percorsi_checkpoint_job(job_id)
+
+    df_da_fare = df_lavoro[
+        ~df_lavoro["_id_riga_backup"].isin(risultati_primari_per_id.keys())
+    ].reset_index(drop=True)
+    totale_rimanenti = len(df_da_fare)
 
     gemini_avviso_mostrato = False
     gemini_disabilitato_errore = False
     tempo_inizio = time.time()
-    stima_iniziale_per_riga = 3.5
-    created_at_iso = datetime.now(timezone.utc).isoformat()
+    stima_iniziale_per_riga = 5.5
+    created_at_iso = created_at_originale or datetime.now(timezone.utc).isoformat()
+    ultime_stats = {
+        "nuove_email": int((stats_iniziali or {}).get("nuove_email", 0) or 0),
+        "nuovi_telefoni": int((stats_iniziali or {}).get("nuovi_telefoni", 0) or 0),
+        "nuovi_siti": int((stats_iniziali or {}).get("nuovi_siti", 0) or 0),
+        "recensioni_google": int((stats_iniziali or {}).get("recensioni_google", 0) or 0),
+    }
 
     def aggiorna_job_memoria(**campi):
         with store["lock"]:
@@ -2916,12 +3094,13 @@ def esegui_ricerca_background(
         with store["lock"]:
             if profilo in store["profili"] and store["profili"][profilo].get("job_id") == job_id:
                 warns = list(store["profili"][profilo].get("warnings", []))
-                if msg not in warns and len(warns) < 10:
+                if msg not in warns and len(warns) < 12:
                     warns.append(msg)
                     store["profili"][profilo]["warnings"] = warns
 
-    def salva_su_supabase_record(stato_val, righe_elab, stats_dict=None, path_val="", err_val=""):
-        stats_dict = stats_dict or {}
+    def salva_su_supabase_record(stato_val, righe_elab, stats_dict=None, path_val=None, err_val=""):
+        stats_dict = stats_dict if stats_dict is not None else ultime_stats
+        path_eff = ultimo_storage_path_excel if path_val is None else path_val
         rec = {
             "id": job_id,
             "created_at": created_at_iso,
@@ -2935,7 +3114,7 @@ def esegui_ricerca_background(
             "nuovi_telefoni": int(stats_dict.get("nuovi_telefoni", 0)),
             "nuovi_siti": int(stats_dict.get("nuovi_siti", 0)),
             "recensioni_google": int(stats_dict.get("recensioni_google", 0)),
-            "storage_path": path_val,
+            "storage_path": path_eff,
             "errore": str(err_val or "")[:500],
         }
         ok, err_s = supabase_upsert_record(rec, supa_url, supa_key)
@@ -2943,13 +3122,35 @@ def esegui_ricerca_background(
             aggiungi_warning(f"Errore salvataggio storico Supabase: {err_s}")
         return rec
 
-    try:
-        salva_su_supabase_record("In corso", 0, {}, "", "")
+    def salva_checkpoint_json_risultati():
+        if not supa_url or not supa_key:
+            return
+        payload = {str(k): v for k, v in risultati_primari_per_id.items()}
+        supabase_upload_json(path_chk_risultati, payload, supa_url, supa_key)
 
-        righe_completate = 0
+    try:
+        # Salva una sola volta lo stato iniziale (per permettere l'auto-ripresa in caso di riavvio server)
+        if supa_url and supa_key and not is_resume:
+            df_ser = df_backup.fillna("").astype(str)
+            payload_input = {
+                "columns": list(df_ser.columns),
+                "rows": df_ser.to_dict(orient="records"),
+                "cols_map": cols_map,
+                "id_righe_saltate": sorted(list(id_righe_saltate or ())),
+                "usa_gemini_search": bool(usa_gemini_search),
+                "file_originale": file_originale,
+                "output_filename": output_filename,
+                "storage_path": storage_path,
+            }
+            supabase_upload_json(path_chk_input, payload_input, supa_url, supa_key)
+            del df_ser, payload_input
+            gc.collect()
+
+        salva_su_supabase_record("In corso", righe_completate, ultime_stats, ultimo_storage_path_excel, "")
+
         interrotto = False
 
-        for idx_loop, (_, row) in enumerate(df_lavoro.iterrows()):
+        for idx_loop, (_, row) in enumerate(df_da_fare.iterrows()):
             if stop_event.is_set():
                 interrotto = True
                 break
@@ -2957,7 +3158,6 @@ def esegui_ricerca_background(
             id_riga = int(row["_id_riga_backup"])
             piva_nota = str(row["_piva_input_norm"]).strip()
             cf_noto = str(row["_cf_input_norm"]).strip()
-            sito_input = str(row.get("_sito_input_norm", "")).strip()
 
             azienda = str(row[col_azienda]).strip() if valore_presente(row[col_azienda]) else ""
             localita = (
@@ -2967,501 +3167,501 @@ def esegui_ricerca_background(
             )
 
             if idx_loop == 0:
-                tempo_rimanente = totale_da_elaborare * stima_iniziale_per_riga
+                tempo_rimanente = totale_rimanenti * stima_iniziale_per_riga
             else:
                 trascorso = time.time() - tempo_inizio
                 media_riga = trascorso / idx_loop
-                tempo_rimanente = media_riga * (totale_da_elaborare - idx_loop)
+                tempo_rimanente = media_riga * (totale_rimanenti - idx_loop)
 
             info_fiscale = f" (CF/P.IVA: {piva_nota or cf_noto})" if (piva_nota or cf_noto) else ""
+            riga_corrente_num = righe_gia_fatte_inizio + idx_loop + 1
             aggiorna_job_memoria(
-                righe_elaborate=idx_loop,
+                righe_elaborate=righe_completate,
                 azienda_corrente=f"{azienda}{info_fiscale}",
                 eta_secondi=tempo_rimanente,
                 messaggio_stato=(
-                    f"[{profilo}] Elaborazione [{idx_loop + 1}/{totale_da_elaborare}]: "
+                    f"[{profilo}] Elaborazione [{riga_corrente_num}/{totale_da_elaborare}]: "
                     f"**{azienda}**{info_fiscale}"
                 ),
             )
 
-            # PRE-VERIFICA FISCALE: eseguita SOLO se c'è P.IVA/CF ma MANCA la località
-            piva_pre, cf_pre, citta_fiscale, cap_fiscale, confermato_pre = "", "", "", "", False
-            if (piva_nota or cf_noto) and not localita:
-                piva_pre, cf_pre, citta_fiscale, cap_fiscale, confermato_pre = cerca_su_ufficio_camerale(
-                    azienda,
-                    citta=localita,
-                    piva_nota=piva_nota,
-                    cf_noto=cf_noto,
-                )
-
-            loc_per_maps = localita or citta_fiscale
-            persona_senza_sede = bool(
-                is_cf_persona_fisica(cf_noto) and not loc_per_maps and not cap_fiscale
-            )
-
-            # LIVELLO 1: Google Places API
-            candidati_maps, err_maps = cerca_su_google_places(
-                azienda,
-                loc_per_maps,
-                api_key=places_api_key,
-                cap_hint=cap_fiscale,
-                persona_senza_sede=persona_senza_sede,
-            )
-            if err_maps:
-                aggiungi_warning(err_maps)
-            num_candidati = len(candidati_maps)
-
-            miglior_risultato_riga = None
-            miglior_punteggio_riga = -1
-
-            nome_comm_target = estrai_nome_commerciale(azienda)
-            tokens_distintivi = token_significativi_azienda(nome_comm_target)
-
-            for pos_omonimo, dati_maps in enumerate(candidati_maps, start=1):
-                loc_effettiva = loc_per_maps or dati_maps.get("Citta_Maps", "")
-                indirizzo_maps = dati_maps.get("Indirizzo", "")
-                cap_maps = dati_maps.get("CAP", "") or cap_fiscale
-
-                # PRIORITÀ 1 FISCALE: Ufficio Camerale solo se P.IVA non è ancora nota
-                piva_finale = piva_pre or piva_nota
-                cf_finale = cf_pre or cf_noto
-                if not piva_finale and not (cf_noto and is_cf_persona_fisica(cf_noto)):
-                    piva_uc, cf_uc, _, _, _ = cerca_su_ufficio_camerale(
+            try:
+                # PRE-VERIFICA FISCALE: ricava sede/CAP reali da Ufficio Camerale
+                piva_pre, cf_pre, citta_fiscale, cap_fiscale, confermato_pre = "", "", "", "", False
+                if piva_nota or cf_noto:
+                    piva_pre, cf_pre, citta_fiscale, cap_fiscale, confermato_pre = cerca_su_ufficio_camerale(
                         azienda,
-                        indirizzo=indirizzo_maps,
-                        cap=cap_maps,
-                        citta=loc_effettiva,
+                        citta=localita,
                         piva_nota=piva_nota,
                         cf_noto=cf_noto,
                     )
-                    piva_finale = piva_uc or piva_finale
-                    cf_finale = cf_uc or cf_finale
+                    time.sleep(0.35)
 
-                # LIVELLO 2: Sito Web (PRIMA il sito fornito nel file utente, POI eventuale sito da Google Maps)
-                sito_verificato = ""
-                motivo_verifica = ""
-                email_sito = ""
-                tel_sito = ""
-                pive_sito = []
-                cf_sito = []
-                socials_trovati = {}
-                match_fiscale_sito = False
-                conflitto_sito_maps = False
-
-                if sito_input:
-                    (
-                        ok_in,
-                        motivo_in,
-                        em_in,
-                        tel_in,
-                        p_in,
-                        c_in,
-                        mf_in,
-                        _,
-                        soc_in,
-                    ) = estrai_dati_da_sito(
-                        sito_input,
-                        nome_azienda=azienda,
-                        citta=loc_effettiva,
-                        cap=cap_maps,
-                        piva_nota=piva_finale,
-                        cf_noto=cf_finale,
-                        da_google_maps=False,
-                        da_input_utente=True,
-                    )
-                    if ok_in:
-                        sito_verificato = sito_input
-                        motivo_verifica = motivo_in
-                        email_sito = em_in
-                        tel_sito = tel_in
-                        pive_sito.extend(p_in)
-                        cf_sito.extend(c_in)
-                        match_fiscale_sito = mf_in
-                        socials_trovati.update(soc_in)
-
-                sito_maps_raw = dati_maps.get("Sito_Web", "")
-                if sito_maps_raw and (
-                    not sito_verificato
-                    or (
-                        estrai_dominio(sito_maps_raw) != estrai_dominio(sito_verificato)
-                        and (not email_sito or not (dati_maps.get("Telefono_Maps") or tel_sito))
-                    )
-                ):
-                    (
-                        ok_sito,
-                        motivo_s,
-                        em_m,
-                        tel_m,
-                        p_m,
-                        c_m,
-                        mf_m,
-                        conflitto_sito_maps,
-                        soc_m,
-                    ) = estrai_dati_da_sito(
-                        sito_maps_raw,
-                        nome_azienda=azienda,
-                        citta=loc_effettiva,
-                        cap=cap_maps,
-                        piva_nota=piva_finale,
-                        cf_noto=cf_finale,
-                        da_google_maps=True,
-                        da_input_utente=False,
-                    )
-                    if ok_sito:
-                        if not sito_verificato:
-                            sito_verificato = sito_maps_raw
-                            motivo_verifica = motivo_s
-                        email_sito = unisci_valori(email_sito, em_m, lowercase=True, max_items=2)
-                        tel_sito = unisci_valori(tel_sito, tel_m, lowercase=False, max_items=2)
-                        pive_sito.extend(p_m)
-                        cf_sito.extend(c_m)
-                        match_fiscale_sito = match_fiscale_sito or mf_m
-                        for sk, sv in soc_m.items():
-                            if sk not in socials_trovati:
-                                socials_trovati[sk] = sv
-
-                if conflitto_sito_maps:
-                    dati_maps = {
-                        "Trovato_Maps": "No",
-                        "Nome_Maps": "",
-                        "Stato_Attivita": "",
-                        "Valutazione_Media": "",
-                        "Numero_Recensioni": "",
-                        "Indirizzo": "",
-                        "CAP": "",
-                        "Citta_Maps": "",
-                        "Telefono_Maps": "",
-                        "Sito_Web": "",
-                        "Dominio": "",
-                        "Link_Maps": "",
-                    }
-                    loc_effettiva = loc_per_maps
-                    indirizzo_maps = ""
-                    cap_maps = cap_fiscale
-
-                if (
-                    persona_senza_sede
-                    and not match_fiscale_sito
-                    and len(token_significativi_azienda(estrai_nome_commerciale(azienda))) <= 2
-                ):
-                    dati_maps["Telefono_Maps"] = ""
-
-                if not piva_finale and pive_sito and (match_fiscale_sito or not cf_noto):
-                    piva_finale = seleziona_migliore(pive_sito)
-                if not cf_finale and cf_sito:
-                    cf_finale = seleziona_migliore(cf_sito)
-                if not piva_finale and cf_finale and valida_piva(cf_finale) and "fondazione" not in azienda.lower():
-                    piva_finale = cf_finale
-
-                # LIVELLO 3: DuckDuckGo Web (si salta subito se abbiamo già Email, Telefono E Sito)
-                pive_web = []
-                cf_web = []
-                manca_tel = not (dati_maps["Telefono_Maps"] or tel_sito)
-                manca_email = not email_sito
-                manca_sito = not sito_verificato
-
-                if manca_email or manca_tel or manca_sito:
-                    dati_web, pive_web, cf_web = cerca_su_duckduckgo_web(
-                        azienda,
-                        localita=loc_effettiva,
-                        cap=cap_maps,
-                        piva_nota=piva_finale,
-                        cf_noto=cf_finale,
-                        cerca_sito_ufficiale=manca_sito,
-                        dominio_verificato=estrai_dominio(sito_verificato),
-                    )
-                    dati_maps.update(dati_web)
-                    if not sito_verificato and dati_web.get("Sito_Web_Trovato_DDG"):
-                        sito_verificato = dati_web["Sito_Web_Trovato_DDG"]
-                        motivo_verifica = dati_web.get("Motivo_Verifica_DDG", "")
-                else:
-                    dati_maps.update(
-                        {
-                            "Query_Web_Usata": "",
-                            "Email_Web": "",
-                            "Telefono_Web": "",
-                            "Sito_Web_Trovato_DDG": "",
-                            "Motivo_Verifica_DDG": "",
-                            "Facebook": "",
-                            "Instagram": "",
-                            "LinkedIn": "",
-                            "TikTok": "",
-                            "PagineGialle_Bianche": "",
-                            "Albi_Portali_Directory": "",
-                        }
-                    )
-
-                for sk in ["Facebook", "Instagram", "LinkedIn", "TikTok"]:
-                    if not dati_maps.get(sk) and socials_trovati.get(sk):
-                        dati_maps[sk] = socials_trovati[sk]
-
-                # LIVELLO 4 (RECUPERO): Google Search tramite Gemini
-                # Se Email, Telefono e Sito sono già tutti presenti, si ferma subito
-                email_gemini = ""
-                tel_gemini = ""
-                pec_trovata = ""
-                stato_google_search = "Non necessario (contatti già completi)"
-
-                ancora_manca_email = not (email_sito or dati_maps.get("Email_Web"))
-                ancora_manca_tel = not (
-                    dati_maps.get("Telefono_Maps") or tel_sito or dati_maps.get("Telefono_Web")
+                loc_per_maps = localita or citta_fiscale
+                persona_senza_sede = bool(
+                    is_cf_persona_fisica(cf_noto) and not loc_per_maps and not cap_fiscale
                 )
-                ancora_manca_sito = not sito_verificato
 
-                if ancora_manca_email or ancora_manca_tel or ancora_manca_sito:
-                    if not usa_gemini_search or not gemini_api_key:
-                        stato_google_search = "Disattivato"
-                    elif gemini_disabilitato_errore:
-                        stato_google_search = "Disabilitato (errore chiave Gemini)"
-                    else:
-                        res_g, err_g, stato_google_search = cerca_con_gemini_google_search(
-                            nome_azienda=azienda,
-                            localita=loc_effettiva,
+                # LIVELLO 1: Google Places API
+                candidati_maps, err_maps = cerca_su_google_places(
+                    azienda,
+                    loc_per_maps,
+                    api_key=places_api_key,
+                    cap_hint=cap_fiscale,
+                    persona_senza_sede=persona_senza_sede,
+                )
+                if err_maps:
+                    aggiungi_warning(err_maps)
+                num_candidati = len(candidati_maps)
+
+                miglior_risultato_riga = None
+                miglior_punteggio_riga = -1
+
+                nome_comm_target = estrai_nome_commerciale(azienda)
+                tokens_distintivi = token_significativi_azienda(nome_comm_target)
+
+                for pos_omonimo, dati_maps in enumerate(candidati_maps, start=1):
+                    loc_effettiva = loc_per_maps or dati_maps.get("Citta_Maps", "")
+                    indirizzo_maps = dati_maps.get("Indirizzo", "")
+                    cap_maps = dati_maps.get("CAP", "") or cap_fiscale
+
+                    # PRIORITÀ 1 FISCALE: Ufficio Camerale se P.IVA non ancora nota
+                    piva_finale = piva_pre or piva_nota
+                    cf_finale = cf_pre or cf_noto
+                    if not piva_finale and not (cf_noto and is_cf_persona_fisica(cf_noto)):
+                        piva_uc, cf_uc, _, _, _ = cerca_su_ufficio_camerale(
+                            azienda,
                             indirizzo=indirizzo_maps,
+                            cap=cap_maps,
+                            citta=loc_effettiva,
+                            piva_nota=piva_nota,
+                            cf_noto=cf_noto,
+                        )
+                        piva_finale = piva_uc or piva_finale
+                        cf_finale = cf_uc or cf_finale
+                        time.sleep(0.35)
+
+                    # LIVELLO 2: Sito Web da Google Maps
+                    sito_verificato = ""
+                    motivo_verifica = ""
+                    email_sito = ""
+                    tel_sito = ""
+                    pive_sito = []
+                    cf_sito = []
+                    socials_trovati = {}
+                    match_fiscale_sito = False
+                    conflitto_sito_maps = False
+
+                    if dati_maps["Sito_Web"]:
+                        (
+                            ok_sito,
+                            motivo_s,
+                            email_sito,
+                            tel_sito,
+                            pive_sito,
+                            cf_sito,
+                            match_fiscale_sito,
+                            conflitto_sito_maps,
+                            socials_trovati,
+                        ) = estrai_dati_da_sito(
+                            dati_maps["Sito_Web"],
+                            nome_azienda=azienda,
+                            citta=loc_effettiva,
+                            cap=cap_maps,
                             piva_nota=piva_finale,
                             cf_noto=cf_finale,
-                            sito_noto=sito_verificato,
-                            gemini_api_key=gemini_api_key,
+                            da_google_maps=True,
                         )
-                        if err_g:
-                            err_low = err_g.lower()
-                            if not gemini_avviso_mostrato:
-                                gemini_avviso_mostrato = True
-                                chiave_gem_nome = PROFILI_SECRETS[profilo][1]
-                                aggiungi_warning(
-                                    f"Google Search (Gemini) per {profilo} ha restituito un errore: "
-                                    f"{err_g[:200]}. Controlla `{chiave_gem_nome}` nei Secrets."
-                                )
-                            if any(
-                                k in err_low
-                                for k in [
-                                    "api_key", "permission", "denied", "disabled",
-                                    "403", "402", "api key not valid", "resource_exhausted",
-                                ]
-                            ):
-                                gemini_disabilitato_errore = True
+                        if ok_sito:
+                            sito_verificato = dati_maps["Sito_Web"]
+                            motivo_verifica = motivo_s
 
-                        if res_g.get("pec"):
-                            pec_trovata = res_g["pec"]
-                        if not piva_finale and res_g.get("piva"):
-                            piva_finale = res_g["piva"]
-                            cf_finale = cf_finale or piva_finale
+                    if conflitto_sito_maps:
+                        dati_maps = {
+                            "Trovato_Maps": "No",
+                            "Nome_Maps": "",
+                            "Stato_Attivita": "",
+                            "Valutazione_Media": "",
+                            "Numero_Recensioni": "",
+                            "Indirizzo": "",
+                            "CAP": "",
+                            "Citta_Maps": "",
+                            "Telefono_Maps": "",
+                            "Sito_Web": "",
+                            "Dominio": "",
+                            "Link_Maps": "",
+                        }
+                        loc_effettiva = loc_per_maps
+                        indirizzo_maps = ""
+                        cap_maps = cap_fiscale
 
-                        if ancora_manca_sito and res_g.get("sito_web"):
-                            (
-                                ok_sg,
-                                motivo_sg,
-                                em_sg,
-                                tel_sg,
-                                p_sg,
-                                c_sg,
-                                mf_sg,
-                                confl_sg,
-                                soc_sg,
-                            ) = estrai_dati_da_sito(
-                                res_g["sito_web"],
-                                nome_azienda=azienda,
-                                citta=loc_effettiva or res_g.get("citta", ""),
-                                cap=cap_maps or res_g.get("cap", ""),
-                                piva_nota=piva_finale,
-                                cf_noto=cf_finale,
-                                da_google_maps=False,
-                            )
-                            if not confl_sg:
-                                sito_verificato = res_g["sito_web"]
-                                if ok_sg:
-                                    motivo_verifica = motivo_sg
-                                    match_fiscale_sito = match_fiscale_sito or mf_sg
-                                    email_sito = unisci_valori(email_sito, em_sg, lowercase=True, max_items=2)
-                                    tel_sito = unisci_valori(tel_sito, tel_sg, lowercase=False, max_items=2)
-                                    for sk, sv in soc_sg.items():
-                                        if not dati_maps.get(sk):
-                                            dati_maps[sk] = sv
-                                else:
-                                    motivo_verifica = motivo_verifica or "Alta (Google Search verificato)"
+                    if (
+                        persona_senza_sede
+                        and not match_fiscale_sito
+                        and len(token_significativi_azienda(estrai_nome_commerciale(azienda))) <= 2
+                    ):
+                        dati_maps["Telefono_Maps"] = ""
 
-                        if res_g.get("email"):
-                            email_gemini = res_g["email"]
-                        if res_g.get("telefono"):
-                            tel_gemini = res_g["telefono"]
-                        if (email_gemini or tel_gemini) and not motivo_verifica:
-                            motivo_verifica = "Alta (Google Search verificato)"
+                    if not piva_finale and pive_sito and (match_fiscale_sito or not cf_noto):
+                        piva_finale = seleziona_migliore(pive_sito)
+                    if not cf_finale and cf_sito:
+                        cf_finale = seleziona_migliore(cf_sito)
+                    if not piva_finale and cf_finale and valida_piva(cf_finale) and "fondazione" not in azienda.lower():
+                        piva_finale = cf_finale
 
-                email_trovata = unisci_valori(
-                    email_sito,
-                    dati_maps.get("Email_Web", ""),
-                    email_gemini,
-                    lowercase=True,
-                    max_items=2,
-                )
+                    # LIVELLO 3: DuckDuckGo Web
+                    pive_web = []
+                    cf_web = []
+                    manca_tel = not (dati_maps["Telefono_Maps"] or tel_sito)
+                    manca_email = not email_sito
+                    manca_sito = not sito_verificato
 
-                tel_candidati = []
-                for fonte_tel, is_maps in [
-                    (dati_maps.get("Telefono_Maps", ""), True),
-                    (tel_sito, False),
-                    (dati_maps.get("Telefono_Web", ""), False),
-                    (tel_gemini, True),
-                ]:
-                    if valore_presente(fonte_tel):
-                        for singolo in str(fonte_tel).split(","):
-                            v = normalizza_e_valida_telefono(
-                                singolo,
-                                piva_nota=piva_finale,
-                                cf_noto=cf_finale,
-                                da_google_maps=is_maps,
-                            )
-                            if v:
-                                tel_candidati.append(v)
-
-                telefono_trovato = unisci_valori(*tel_candidati, lowercase=False, max_items=2)
-                contatti_completi = bool(email_trovata and telefono_trovato and sito_verificato)
-
-                # Fallback fiscale solo se non abbiamo già tutti i contatti necessari
-                if not piva_finale and not contatti_completi:
-                    piva_fb, cf_fb = cerca_piva_cf_fallback(
-                        azienda,
-                        indirizzo=indirizzo_maps,
-                        cap=cap_maps,
-                        citta=loc_effettiva,
-                        piva_nota=piva_nota,
-                        cf_noto=cf_noto,
-                    )
-                    if piva_fb:
-                        piva_finale = piva_fb
-                        cf_finale = cf_finale or cf_fb
-                    elif pive_web and not cf_noto:
-                        piva_finale = seleziona_migliore(pive_web)
-                        cf_finale = cf_finale or (seleziona_migliore(cf_web) if cf_web else piva_finale)
-
-                if not cf_finale and piva_finale:
-                    cf_finale = piva_finale
-
-                if not motivo_verifica:
-                    if dati_maps.get("Trovato_Maps") == "Sì" and telefono_trovato:
-                        motivo_verifica = (
-                            "Alta (Maps + Sede da P.IVA/CF)"
-                            if confermato_pre
-                            else "Alta (Google Maps verificato)"
+                    if manca_email or manca_tel or manca_sito:
+                        dati_web, pive_web, cf_web = cerca_su_duckduckgo_web(
+                            azienda,
+                            localita=loc_effettiva,
+                            cap=cap_maps,
+                            piva_nota=piva_finale,
+                            cf_noto=cf_finale,
+                            cerca_sito_ufficiale=manca_sito,
+                            dominio_verificato=estrai_dominio(sito_verificato),
                         )
-                    elif telefono_trovato and dati_maps.get("PagineGialle_Bianche"):
-                        motivo_verifica = "Media (PagineGialle verificato)"
-                    elif email_trovata or telefono_trovato or sito_verificato:
-                        motivo_verifica = "Media (Fonte verificata)"
+                        dati_maps.update(dati_web)
+                        if not sito_verificato and dati_web.get("Sito_Web_Trovato_DDG"):
+                            sito_verificato = dati_web["Sito_Web_Trovato_DDG"]
+                            motivo_verifica = dati_web.get("Motivo_Verifica_DDG", "")
+                        time.sleep(0.5)
                     else:
-                        motivo_verifica = "Nessun contatto sicuro trovato"
+                        dati_maps.update(
+                            {
+                                "Query_Web_Usata": "",
+                                "Email_Web": "",
+                                "Telefono_Web": "",
+                                "Sito_Web_Trovato_DDG": "",
+                                "Motivo_Verifica_DDG": "",
+                                "Facebook": "",
+                                "Instagram": "",
+                                "LinkedIn": "",
+                                "TikTok": "",
+                                "PagineGialle_Bianche": "",
+                                "Albi_Portali_Directory": "",
+                            }
+                        )
+                        time.sleep(0.15)
 
-                record_risultato = {
+                    for sk in ["Facebook", "Instagram", "LinkedIn", "TikTok"]:
+                        if not dati_maps.get(sk) and socials_trovati.get(sk):
+                            dati_maps[sk] = socials_trovati[sk]
+
+                    # LIVELLO 4 (RECUPERO): Google Search tramite Gemini
+                    email_gemini = ""
+                    tel_gemini = ""
+                    pec_trovata = ""
+                    stato_google_search = "Non necessario (contatti già completi)"
+
+                    ancora_manca_email = not (email_sito or dati_maps.get("Email_Web"))
+                    ancora_manca_tel = not (
+                        dati_maps.get("Telefono_Maps") or tel_sito or dati_maps.get("Telefono_Web")
+                    )
+                    ancora_manca_sito = not sito_verificato
+                    ancora_manca_piva = not piva_finale
+
+                    if ancora_manca_email or ancora_manca_tel or ancora_manca_sito or ancora_manca_piva:
+                        if not usa_gemini_search or not gemini_api_key:
+                            stato_google_search = "Disattivato"
+                        elif gemini_disabilitato_errore:
+                            stato_google_search = "Disabilitato (errore chiave Gemini)"
+                        else:
+                            res_g, err_g, stato_google_search = cerca_con_gemini_google_search(
+                                nome_azienda=azienda,
+                                localita=loc_effettiva,
+                                indirizzo=indirizzo_maps,
+                                piva_nota=piva_finale,
+                                cf_noto=cf_finale,
+                                sito_noto=sito_verificato,
+                                gemini_api_key=gemini_api_key,
+                            )
+                            if err_g:
+                                err_low = err_g.lower()
+                                if not gemini_avviso_mostrato:
+                                    gemini_avviso_mostrato = True
+                                    chiave_gem_nome = PROFILI_SECRETS[profilo][1]
+                                    aggiungi_warning(
+                                        f"Google Search (Gemini) per {profilo} ha restituito un errore: "
+                                        f"{err_g[:200]}. Controlla `{chiave_gem_nome}` nei Secrets."
+                                    )
+                                if any(
+                                    k in err_low
+                                    for k in [
+                                        "api_key", "permission", "denied", "disabled",
+                                        "403", "402", "api key not valid", "resource_exhausted",
+                                    ]
+                                ):
+                                    gemini_disabilitato_errore = True
+
+                            if res_g.get("pec"):
+                                pec_trovata = res_g["pec"]
+                            if not piva_finale and res_g.get("piva"):
+                                piva_finale = res_g["piva"]
+                                cf_finale = cf_finale or piva_finale
+
+                            if ancora_manca_sito and res_g.get("sito_web"):
+                                (
+                                    ok_sg,
+                                    motivo_sg,
+                                    em_sg,
+                                    tel_sg,
+                                    p_sg,
+                                    c_sg,
+                                    mf_sg,
+                                    confl_sg,
+                                    soc_sg,
+                                ) = estrai_dati_da_sito(
+                                    res_g["sito_web"],
+                                    nome_azienda=azienda,
+                                    citta=loc_effettiva or res_g.get("citta", ""),
+                                    cap=cap_maps or res_g.get("cap", ""),
+                                    piva_nota=piva_finale,
+                                    cf_noto=cf_finale,
+                                    da_google_maps=False,
+                                )
+                                if not confl_sg:
+                                    sito_verificato = res_g["sito_web"]
+                                    if ok_sg:
+                                        motivo_verifica = motivo_sg
+                                        match_fiscale_sito = match_fiscale_sito or mf_sg
+                                        email_sito = unisci_valori(email_sito, em_sg, lowercase=True, max_items=2)
+                                        tel_sito = unisci_valori(tel_sito, tel_sg, lowercase=False, max_items=2)
+                                        for sk, sv in soc_sg.items():
+                                            if not dati_maps.get(sk):
+                                                dati_maps[sk] = sv
+                                    else:
+                                        motivo_verifica = motivo_verifica or "Alta (Google Search verificato)"
+
+                            if res_g.get("email"):
+                                email_gemini = res_g["email"]
+                            if res_g.get("telefono"):
+                                tel_gemini = res_g["telefono"]
+                            if (email_gemini or tel_gemini) and not motivo_verifica:
+                                motivo_verifica = "Alta (Google Search verificato)"
+
+                    # Fallback fiscale
+                    if not piva_finale:
+                        piva_fb, cf_fb = cerca_piva_cf_fallback(
+                            azienda,
+                            indirizzo=indirizzo_maps,
+                            cap=cap_maps,
+                            citta=loc_effettiva,
+                            piva_nota=piva_nota,
+                            cf_noto=cf_noto,
+                        )
+                        if piva_fb:
+                            piva_finale = piva_fb
+                            cf_finale = cf_finale or cf_fb
+                        elif pive_web and not cf_noto:
+                            piva_finale = seleziona_migliore(pive_web)
+                            cf_finale = cf_finale or (seleziona_migliore(cf_web) if cf_web else piva_finale)
+
+                    if not cf_finale and piva_finale:
+                        cf_finale = piva_finale
+
+                    email_trovata = unisci_valori(
+                        email_sito,
+                        dati_maps.get("Email_Web", ""),
+                        email_gemini,
+                        lowercase=True,
+                        max_items=2,
+                    )
+
+                    tel_candidati = []
+                    for fonte_tel, is_maps in [
+                        (dati_maps.get("Telefono_Maps", ""), True),
+                        (tel_sito, False),
+                        (dati_maps.get("Telefono_Web", ""), False),
+                        (tel_gemini, True),
+                    ]:
+                        if valore_presente(fonte_tel):
+                            for singolo in str(fonte_tel).split(","):
+                                v = normalizza_e_valida_telefono(
+                                    singolo,
+                                    piva_nota=piva_finale,
+                                    cf_noto=cf_finale,
+                                    da_google_maps=is_maps,
+                                )
+                                if v:
+                                    tel_candidati.append(v)
+
+                    telefono_trovato = unisci_valori(*tel_candidati, lowercase=False, max_items=2)
+
+                    if not motivo_verifica:
+                        if dati_maps.get("Trovato_Maps") == "Sì" and telefono_trovato:
+                            motivo_verifica = (
+                                "Alta (Maps + Sede da P.IVA/CF)"
+                                if confermato_pre
+                                else "Alta (Google Maps verificato)"
+                            )
+                        elif telefono_trovato and dati_maps.get("PagineGialle_Bianche"):
+                            motivo_verifica = "Media (PagineGialle verificato)"
+                        elif email_trovata or telefono_trovato or sito_verificato:
+                            motivo_verifica = "Media (Fonte verificata)"
+                        else:
+                            motivo_verifica = "Nessun contatto sicuro trovato"
+
+                    record_risultato = {
+                        "Azienda_Ricerca": azienda,
+                        "Esito_Verifica": motivo_verifica,
+                        "Stato_Google_Search": stato_google_search,
+                        "PEC_Trovata": pec_trovata,
+                        "P.IVA_Trovata": piva_finale,
+                        "C.F._Trovato": cf_finale,
+                        "Email_Trovata": email_trovata,
+                        "Telefono_Trovato": telefono_trovato,
+                        "Sito_Web_Trovato": sito_verificato,
+                        "Omonimia": (
+                            f"Sì ({pos_omonimo} di {num_candidati})"
+                            if num_candidati > 1
+                            else "No"
+                        ),
+                        "Trovato_Maps": dati_maps.get("Trovato_Maps", "No"),
+                        "Nome_Maps": dati_maps.get("Nome_Maps", ""),
+                        "Stato_Attivita": dati_maps.get("Stato_Attivita", ""),
+                        "Valutazione_Media": dati_maps.get("Valutazione_Media", ""),
+                        "Numero_Recensioni": dati_maps.get("Numero_Recensioni", ""),
+                        "Indirizzo": dati_maps.get("Indirizzo", ""),
+                        "CAP": dati_maps.get("CAP", ""),
+                        "Citta_Maps": dati_maps.get("Citta_Maps", ""),
+                        "Dominio": estrai_dominio(sito_verificato),
+                        "Link_Maps": dati_maps.get("Link_Maps", ""),
+                        "Facebook": dati_maps.get("Facebook", ""),
+                        "Instagram": dati_maps.get("Instagram", ""),
+                        "LinkedIn": dati_maps.get("LinkedIn", ""),
+                        "TikTok": dati_maps.get("TikTok", ""),
+                        "PagineGialle_Bianche": dati_maps.get("PagineGialle_Bianche", ""),
+                        "Albi_Portali_Directory": dati_maps.get("Albi_Portali_Directory", ""),
+                    }
+
+                    score_cand = 0
+                    if match_fiscale_sito or "P.IVA/CF" in motivo_verifica:
+                        score_cand += 12
+                    if cap_fiscale and dati_maps.get("CAP") == cap_fiscale:
+                        score_cand += 5
+                    if email_trovata:
+                        score_cand += 3
+                    if telefono_trovato:
+                        score_cand += 3
+                    if sito_verificato:
+                        score_cand += 2
+                    if dati_maps.get("Trovato_Maps") == "Sì":
+                        score_cand += 1
+                    if valore_presente(dati_maps.get("Valutazione_Media")):
+                        score_cand += 1
+
+                    nome_maps_low = normalizza_sigle_nome(dati_maps.get("Nome_Maps", ""))
+                    dom_low = estrai_dominio(sito_verificato)
+                    if tokens_distintivi:
+                        trovati_dist = sum(
+                            1 for t in tokens_distintivi if t in nome_maps_low or t in dom_low
+                        )
+                        if trovati_dist >= max(1, math.ceil(len(tokens_distintivi) * 0.6)):
+                            score_cand += 4
+
+                    if score_cand > miglior_punteggio_riga:
+                        miglior_punteggio_riga = score_cand
+                        miglior_risultato_riga = record_risultato
+
+                if miglior_risultato_riga is not None:
+                    risultati_primari_per_id[id_riga] = miglior_risultato_riga
+                else:
+                    risultati_primari_per_id[id_riga] = {
+                        "Azienda_Ricerca": azienda,
+                        "Esito_Verifica": "Nessun contatto sicuro trovato",
+                    }
+
+            except Exception as row_exc:
+                # Isola l'errore sulla singola riga: la ricerca non si interrompe mai
+                aggiungi_warning(f"Errore isolato su '{azienda}': {str(row_exc)[:120]}")
+                risultati_primari_per_id[id_riga] = {
                     "Azienda_Ricerca": azienda,
-                    "Esito_Verifica": motivo_verifica,
-                    "Stato_Google_Search": stato_google_search,
-                    "PEC_Trovata": pec_trovata,
-                    "P.IVA_Trovata": piva_finale,
-                    "C.F._Trovato": cf_finale,
-                    "Email_Trovata": email_trovata,
-                    "Telefono_Trovato": telefono_trovato,
-                    "Sito_Web_Trovato": sito_verificato,
-                    "Omonimia": (
-                        f"Sì ({pos_omonimo} di {num_candidati})"
-                        if num_candidati > 1
-                        else "No"
-                    ),
-                    "Trovato_Maps": dati_maps.get("Trovato_Maps", "No"),
-                    "Nome_Maps": dati_maps.get("Nome_Maps", ""),
-                    "Stato_Attivita": dati_maps.get("Stato_Attivita", ""),
-                    "Valutazione_Media": dati_maps.get("Valutazione_Media", ""),
-                    "Numero_Recensioni": dati_maps.get("Numero_Recensioni", ""),
-                    "Indirizzo": dati_maps.get("Indirizzo", ""),
-                    "CAP": dati_maps.get("CAP", ""),
-                    "Citta_Maps": dati_maps.get("Citta_Maps", ""),
-                    "Dominio": estrai_dominio(sito_verificato),
-                    "Link_Maps": dati_maps.get("Link_Maps", ""),
-                    "Facebook": dati_maps.get("Facebook", ""),
-                    "Instagram": dati_maps.get("Instagram", ""),
-                    "LinkedIn": dati_maps.get("LinkedIn", ""),
-                    "TikTok": dati_maps.get("TikTok", ""),
-                    "PagineGialle_Bianche": dati_maps.get("PagineGialle_Bianche", ""),
-                    "Albi_Portali_Directory": dati_maps.get("Albi_Portali_Directory", ""),
+                    "Esito_Verifica": f"Errore temporaneo riga ({str(row_exc)[:80]})",
                 }
 
-                score_cand = 0
-                if match_fiscale_sito or "P.IVA/CF" in motivo_verifica:
-                    score_cand += 12
-                if cap_fiscale and dati_maps.get("CAP") == cap_fiscale:
-                    score_cand += 5
-                if email_trovata:
-                    score_cand += 3
-                if telefono_trovato:
-                    score_cand += 3
-                if sito_verificato:
-                    score_cand += 2
-                if dati_maps.get("Trovato_Maps") == "Sì":
-                    score_cand += 1
-                if valore_presente(dati_maps.get("Valutazione_Media")):
-                    score_cand += 1
-
-                nome_maps_low = normalizza_sigle_nome(dati_maps.get("Nome_Maps", ""))
-                dom_low = estrai_dominio(sito_verificato)
-                if tokens_distintivi:
-                    trovati_dist = sum(
-                        1 for t in tokens_distintivi if t in nome_maps_low or t in dom_low
-                    )
-                    if trovati_dist >= max(1, math.ceil(len(tokens_distintivi) * 0.6)):
-                        score_cand += 4
-
-                if score_cand > miglior_punteggio_riga:
-                    miglior_punteggio_riga = score_cand
-                    miglior_risultato_riga = record_risultato
-
-                # Appena trovati Email, Telefono e Sito Web, si ferma subito senza guardare altri candidati
-                if contatti_completi:
-                    break
-
-            if miglior_risultato_riga is not None:
-                risultati_primari_per_id[id_riga] = miglior_risultato_riga
-
-            righe_completate = idx_loop + 1
+            righe_completate = len(risultati_primari_per_id)
             aggiorna_job_memoria(righe_elaborate=righe_completate)
 
-            # Checkpoint automatico su Supabase ogni N righe
+            # Checkpoint leggero JSON ogni 25 righe + Excel ogni 100 righe (salva RAM)
             if (
                 supa_url
                 and supa_key
                 and righe_completate < totale_da_elaborare
-                and righe_completate % CHECKPOINT_OGNI_N_RIGHE == 0
+                and righe_completate % CHECKPOINT_JSON_OGNI_N_RIGHE == 0
             ):
                 try:
-                    _, _, chk_bytes, chk_stats = riallinea_e_crea_excel_2_fogli(
-                        df_backup=df_backup,
-                        risultati_primari_per_id=risultati_primari_per_id,
-                        cols_map=cols_map,
+                    salva_checkpoint_json_risultati()
+                    deve_salvare_excel = (
+                        not ultimo_storage_path_excel
+                        or (righe_completate % CHECKPOINT_EXCEL_OGNI_N_RIGHE == 0)
                     )
-                    ok_up, _ = supabase_upload_excel(storage_path, chk_bytes, supa_url, supa_key)
-                    salva_su_supabase_record(
-                        "In corso",
-                        righe_completate,
-                        chk_stats,
-                        storage_path if ok_up else "",
-                        "",
-                    )
+                    if deve_salvare_excel:
+                        _, _, chk_bytes, chk_stats = riallinea_e_crea_excel_2_fogli(
+                            df_backup=df_backup,
+                            risultati_primari_per_id=risultati_primari_per_id,
+                            cols_map=cols_map,
+                            id_righe_saltate=id_righe_saltate,
+                        )
+                        ultime_stats = chk_stats
+                        ok_up, _ = supabase_upload_excel(storage_path, chk_bytes, supa_url, supa_key)
+                        if ok_up:
+                            ultimo_storage_path_excel = storage_path
+                        del chk_bytes
+                        salva_su_supabase_record(
+                            "In corso",
+                            righe_completate,
+                            ultime_stats,
+                            ultimo_storage_path_excel,
+                            "",
+                        )
+                    else:
+                        salva_su_supabase_record(
+                            "In corso",
+                            righe_completate,
+                            ultime_stats,
+                            ultimo_storage_path_excel,
+                            "",
+                        )
                 except Exception:
                     pass
+                gc.collect()
 
-        # Costruzione Excel finale (anche se fermato manualmente dall'utente)
+        # Salvataggio finale checkpoint JSON + Excel (anche se fermato manualmente)
+        if interrotto:
+            salva_checkpoint_json_risultati()
+
         df_foglio1, df_foglio2, excel_bytes, stats = riallinea_e_crea_excel_2_fogli(
             df_backup=df_backup,
             risultati_primari_per_id=risultati_primari_per_id,
             cols_map=cols_map,
+            id_righe_saltate=id_righe_saltate,
         )
+        ultime_stats = stats
 
         stato_finale = "Interrotto (parziale)" if interrotto else "Completato"
         tempo_totale = time.time() - tempo_inizio
-        path_salvato = ""
+        path_salvato = ultimo_storage_path_excel
 
         if supa_url and supa_key:
             ok_up, err_up = supabase_upload_excel(storage_path, excel_bytes, supa_url, supa_key)
             if ok_up:
                 path_salvato = storage_path
+                ultimo_storage_path_excel = storage_path
+                if not interrotto:
+                    # Pulisce i file JSON temporanei ora che l'Excel completo è al sicuro
+                    supabase_elimina_file_storage(
+                        [path_chk_input, path_chk_risultati],
+                        supa_url=supa_url,
+                        supa_key=supa_key,
+                    )
             else:
+                salva_checkpoint_json_risultati()
                 aggiungi_warning(f"Errore caricamento Excel su Supabase Storage: {err_up}")
             rec_finale = salva_su_supabase_record(
                 stato_finale, righe_completate, stats, path_salvato, err_up if not ok_up else ""
@@ -3484,11 +3684,16 @@ def esegui_ricerca_background(
                 "errore": "",
             }
 
+        nota_saltate = (
+            f" ({totale_saltate} già complete saltate e mantenute intatte)"
+            if totale_saltate > 0
+            else ""
+        )
         msg_finale = (
-            f"[{profilo}] Ricerca fermata a {righe_completate}/{totale_da_elaborare} imprese in "
-            f"**{formatta_tempo(tempo_totale)}** (risultati parziali salvati)."
+            f"[{profilo}] Ricerca fermata a {righe_completate}/{totale_da_elaborare} imprese{nota_saltate} in "
+            f"**{formatta_tempo(tempo_totale)}** (risultati parziali salvati — puoi riprenderla dallo Storico)."
             if interrotto
-            else f"[{profilo}] Ricerca verificata completata su {totale_da_elaborare} imprese in "
+            else f"[{profilo}] Ricerca verificata completata su {totale_da_elaborare} imprese{nota_saltate} in "
             f"**{formatta_tempo(tempo_totale)}**!"
         )
 
@@ -3515,14 +3720,45 @@ def esegui_ricerca_background(
             )
             store["storico_locale"] = store["storico_locale"][:25]
 
+        gc.collect()
+
     except Exception as exc:
         err_str = str(exc)
-        salva_su_supabase_record("Errore", 0, {}, "", err_str)
+        # Anche su errore imprevisto salva sempre checkpoint + Excel delle righe già fatte
+        try:
+            salva_checkpoint_json_risultati()
+            if risultati_primari_per_id:
+                _, _, err_bytes, err_stats = riallinea_e_crea_excel_2_fogli(
+                    df_backup=df_backup,
+                    risultati_primari_per_id=risultati_primari_per_id,
+                    cols_map=cols_map,
+                    id_righe_saltate=id_righe_saltate,
+                )
+                ultime_stats = err_stats
+                if supa_url and supa_key:
+                    ok_e, _ = supabase_upload_excel(storage_path, err_bytes, supa_url, supa_key)
+                    if ok_e:
+                        ultimo_storage_path_excel = storage_path
+                del err_bytes
+        except Exception:
+            pass
+        salva_su_supabase_record(
+            "Errore",
+            righe_completate,
+            ultime_stats,
+            ultimo_storage_path_excel,
+            err_str,
+        )
         aggiorna_job_memoria(
             stato="Errore",
-            messaggio_stato=f"[{profilo}] Errore imprevisto durante la ricerca: {err_str}",
+            righe_elaborate=righe_completate,
+            messaggio_stato=(
+                f"[{profilo}] Errore imprevisto alla riga {righe_completate}/{totale_da_elaborare}: "
+                f"{err_str} (puoi riprendere dallo Storico)."
+            ),
             errore=err_str,
         )
+        gc.collect()
 
 
 def avvia_job_background(
@@ -3531,24 +3767,52 @@ def avvia_job_background(
     output_filename,
     df_backup,
     df_lavoro,
+    id_righe_saltate,
     cols_map,
     places_api_key,
     gemini_api_key,
     usa_gemini_search,
+    resume_job_id="",
+    risultati_iniziali=None,
+    created_at_originale="",
+    storage_path_esistente="",
+    stats_iniziali=None,
+    motivo_ripresa="",
 ):
     store = get_job_store()
     supa_url, supa_key = leggi_credenziali_supabase()
 
-    timestamp_id = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    job_id = f"{timestamp_id}_{profilo}_{uuid.uuid4().hex[:6]}"
-    safe_name = sanitizza_percorso_storage(output_filename)
-    storage_path = f"{job_id}/{safe_name}"
+    if resume_job_id:
+        job_id = resume_job_id
+        safe_name = sanitizza_percorso_storage(output_filename)
+        storage_path = storage_path_esistente or f"{job_id}/{safe_name}"
+    else:
+        timestamp_id = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        job_id = f"{timestamp_id}_{profilo}_{uuid.uuid4().hex[:6]}"
+        safe_name = sanitizza_percorso_storage(output_filename)
+        storage_path = f"{job_id}/{safe_name}"
+
     stop_event = threading.Event()
+    gia_fatte = len(risultati_iniziali or {})
+    rimanenti = max(0, len(df_lavoro) - gia_fatte)
 
     with store["lock"]:
         esistente = store["profili"].get(profilo)
         if esistente and esistente.get("stato") == "In corso":
             return False
+
+        if resume_job_id and motivo_ripresa == "auto":
+            msg_avvio = (
+                f"[{profilo}] Ripresa automatica dopo riavvio server "
+                f"(da riga {min(gia_fatte + 1, max(1, len(df_lavoro)))}/{len(df_lavoro)})..."
+            )
+        elif resume_job_id:
+            msg_avvio = (
+                f"[{profilo}] Ripresa ricerca da riga "
+                f"{min(gia_fatte + 1, max(1, len(df_lavoro)))}/{len(df_lavoro)}..."
+            )
+        else:
+            msg_avvio = f"[{profilo}] Avvio ricerca in background su {len(df_lavoro)} imprese..."
 
         store["profili"][profilo] = {
             "job_id": job_id,
@@ -3558,10 +3822,11 @@ def avvia_job_background(
             "storage_path": storage_path,
             "stato": "In corso",
             "totale_righe": len(df_lavoro),
-            "righe_elaborate": 0,
+            "righe_saltate": len(id_righe_saltate or ()),
+            "righe_elaborate": gia_fatte,
             "azienda_corrente": "",
-            "eta_secondi": len(df_lavoro) * 3.5,
-            "messaggio_stato": f"[{profilo}] Avvio ricerca in background su {len(df_lavoro)} imprese...",
+            "eta_secondi": rimanenti * 5.5,
+            "messaggio_stato": msg_avvio,
             "warnings": [],
             "errore": "",
             "df_foglio1": None,
@@ -3582,6 +3847,7 @@ def avvia_job_background(
             "storage_path": storage_path,
             "df_backup": df_backup.copy(deep=True),
             "df_lavoro": df_lavoro.copy(deep=True),
+            "id_righe_saltate": set(id_righe_saltate or ()),
             "cols_map": dict(cols_map),
             "places_api_key": places_api_key,
             "gemini_api_key": gemini_api_key,
@@ -3589,11 +3855,155 @@ def avvia_job_background(
             "supa_url": supa_url,
             "supa_key": supa_key,
             "stop_event": stop_event,
+            "risultati_iniziali": dict(risultati_iniziali or {}),
+            "created_at_originale": created_at_originale,
+            "storage_path_excel_esistente": storage_path_esistente,
+            "stats_iniziali": dict(stats_iniziali or {}),
+            "is_resume": bool(resume_job_id),
         },
         daemon=True,
     )
     t.start()
     return True
+
+
+def riprendi_job_da_supabase(
+    job_item,
+    profilo_target,
+    places_api_key,
+    gemini_api_key,
+    supa_url,
+    supa_key,
+    motivo_ripresa="manuale",
+):
+    """
+    Scarica il checkpoint JSON da Supabase e riprende la ricerca interrotta
+    dalla riga esatta in cui si era fermata.
+    """
+    jid = job_item.get("id", "")
+    path_in, path_res = percorsi_checkpoint_job(jid)
+
+    data_in, err_in = supabase_download_json(path_in, supa_url, supa_key)
+    if not data_in:
+        return (
+            False,
+            f"Checkpoint di ripresa non trovato per questa ricerca ({err_in}). "
+            "Nota: solo le ricerche avviate con questa versione supportano la ripresa automatica.",
+        )
+
+    data_res, _ = supabase_download_json(path_res, supa_url, supa_key)
+    risultati_esistenti = {}
+    if isinstance(data_res, dict):
+        for k, v in data_res.items():
+            try:
+                risultati_esistenti[int(k)] = v
+            except Exception:
+                pass
+
+    columns = data_in.get("columns", [])
+    rows = data_in.get("rows", [])
+    cols_map = data_in.get("cols_map", {})
+    id_righe_saltate = {int(x) for x in data_in.get("id_righe_saltate", [])}
+    usa_gemini_search = bool(data_in.get("usa_gemini_search", False))
+    file_orig = data_in.get("file_originale") or job_item.get("file_originale", "file.xlsx")
+    file_out = data_in.get("output_filename") or job_item.get("file_output", "risultato.xlsx")
+    s_path = job_item.get("storage_path") or data_in.get("storage_path", "")
+
+    stats_prec = {
+        "nuove_email": int(job_item.get("nuove_email", 0) or 0),
+        "nuovi_telefoni": int(job_item.get("nuovi_telefoni", 0) or 0),
+        "nuovi_siti": int(job_item.get("nuovi_siti", 0) or 0),
+        "recensioni_google": int(job_item.get("recensioni_google", 0) or 0),
+    }
+
+    df_orig = pd.DataFrame(rows, columns=columns, dtype=str)
+    df_backup, df_lavoro, id_salt = prepara_backup_e_copia_oscurata(
+        df_orig, cols_map, id_righe_saltate_forzate=id_righe_saltate
+    )
+
+    avviato = avvia_job_background(
+        profilo=profilo_target,
+        file_originale=file_orig,
+        output_filename=file_out,
+        df_backup=df_backup,
+        df_lavoro=df_lavoro,
+        id_righe_saltate=id_salt,
+        cols_map=cols_map,
+        places_api_key=places_api_key,
+        gemini_api_key=gemini_api_key,
+        usa_gemini_search=usa_gemini_search,
+        resume_job_id=jid,
+        risultati_iniziali=risultati_esistenti,
+        created_at_originale=job_item.get("created_at", ""),
+        storage_path_esistente=s_path,
+        stats_iniziali=stats_prec,
+        motivo_ripresa=motivo_ripresa,
+    )
+    if not avviato:
+        return False, f"Su {profilo_target} è già in corso un'altra ricerca."
+    return True, ""
+
+
+def avvia_auto_ripresa_se_necessario():
+    """
+    Viene eseguita una sola volta a ogni avvio/riavvio del server Streamlit
+    (anche prima del PIN): se trova ricerche rimaste 'In corso' su Supabase
+    dotate di checkpoint, le fa ripartire da sola in background.
+    """
+    store = get_job_store()
+    with store["lock"]:
+        if store.get("auto_resume_eseguito"):
+            return
+        store["auto_resume_eseguito"] = True
+
+    supa_url, supa_key = leggi_credenziali_supabase()
+    if not supa_url or not supa_key:
+        return
+
+    jobs_in_corso, err = supabase_lista_in_corso(supa_url, supa_key, limit=15)
+    if err or not jobs_in_corso:
+        return
+
+    profili_ripresi = set()
+    log_ripresi = []
+
+    for item in jobs_in_corso:
+        jid = item.get("id", "")
+        prof_item = item.get("profilo", "")
+        if prof_item not in PROFILI_SECRETS:
+            continue
+        if prof_item in profili_ripresi or profilo_in_esecuzione(prof_item) or job_attivo_in_memoria(jid):
+            continue
+
+        tot = int(item.get("totale_righe", 0) or 0)
+        elab = int(item.get("righe_elaborate", 0) or 0)
+        if tot <= 0:
+            continue
+
+        maps_k, gem_k = carica_chiavi_profilo(prof_item)
+        if not maps_k:
+            continue
+
+        ok, _ = riprendi_job_da_supabase(
+            item,
+            prof_item,
+            maps_k,
+            gem_k,
+            supa_url,
+            supa_key,
+            motivo_ripresa="auto",
+        )
+        if ok:
+            profili_ripresi.add(prof_item)
+            file_orig = item.get("file_originale", "file")
+            log_ripresi.append(
+                f"**{prof_item}** ha ripreso automaticamente `{file_orig}` "
+                f"(da riga {min(elab + 1, tot)}/{tot})"
+            )
+
+    if log_ripresi:
+        with store["lock"]:
+            store["auto_resume_log"] = log_ripresi
 
 
 # ==========================================
@@ -3607,16 +4017,18 @@ def _render_stato_job_interno(profilo):
     stato = job.get("stato", "")
     totale = max(1, int(job.get("totale_righe", 1)))
     elab = int(job.get("righe_elaborate", 0))
+    saltate = int(job.get("righe_saltate", 0))
 
     if stato == "In corso":
         st.info(job.get("messaggio_stato", f"[{profilo}] Elaborazione in corso..."))
         st.progress(min(elab / totale, 1.0))
         c_eta, c_btn1, c_btn2 = st.columns([3, 1, 1])
         with c_eta:
+            nota_salt = f" ({saltate} già complete saltate)" if saltate > 0 else ""
             st.caption(
-                f"Avanzamento: **{elab}/{totale}** — "
+                f"Avanzamento: **{elab}/{totale}**{nota_salt} — "
                 f"Tempo stimato rimanente: **{formatta_tempo(job.get('eta_secondi', 0))}** "
-                "(puoi anche chiudere questa scheda: la ricerca continua in background)."
+                "(checkpoint automatico ogni 25 righe su Supabase + auto-ripresa attiva)."
             )
         with c_btn1:
             if st.button("Aggiorna ora", key=f"btn_refresh_{profilo}"):
@@ -3645,6 +4057,9 @@ else:
 # INTERFACCIA UTENTE PRINCIPALE
 # ==========================================
 render_header()
+
+# Controllo auto-ripresa al riavvio del server (gira anche prima del PIN)
+avvia_auto_ripresa_se_necessario()
 
 # ------------------------------------------
 # BLOCCO ACCESSO CON PIN (LETTO DAI SECRETS)
@@ -3694,6 +4109,13 @@ if "storico_anteprima_id" not in st.session_state:
 
 supa_url_cfg, supa_key_cfg = leggi_credenziali_supabase()
 supabase_attivo = bool(supa_url_cfg and supa_key_cfg)
+
+# Avviso se una o più ricerche sono state riprese automaticamente dopo un riavvio server
+store_ui = get_job_store()
+with store_ui["lock"]:
+    auto_log = list(store_ui.get("auto_resume_log", []))
+if auto_log:
+    st.info("Ripresa automatica attiva dopo riavvio server: " + " | ".join(auto_log))
 
 tab_ricerca, tab_storico = st.tabs(["Nuova ricerca / In corso", "Storico ricerche"])
 
@@ -3752,11 +4174,13 @@ with tab_ricerca:
 
         job_corrente = leggi_job_profilo(prof)
 
+        # Se su questo profilo c'è una ricerca in corso, mostra il monitor live
         if job_corrente and job_corrente.get("stato") == "In corso":
             st.divider()
             st.subheader(f"Ricerca in corso su {prof}: `{job_corrente.get('file_originale', '')}`")
             mostra_progresso_live(prof)
         else:
+            # STEP 2: CARICAMENTO FILE, BACKUP E OSCURAMENTO MECCANICO
             uploaded_file = st.file_uploader(
                 "Carica file",
                 type=["png", "jpg", "jpeg", "pdf", "csv", "xlsx", "xls", "ods"],
@@ -3814,33 +4238,57 @@ with tab_ricerca:
                                 "Impossibile trovare la colonna delle aziende. Assicurati che si chiami 'Denominazione' o 'Azienda'."
                             )
                         else:
-                            df_backup, df_lavoro = prepara_backup_e_copia_oscurata(df_input, cols_map)
+                            df_backup, df_lavoro, id_righe_saltate = prepara_backup_e_copia_oscurata(
+                                df_input, cols_map
+                            )
+                            totale_file = len(df_backup)
                             totale_da_elaborare = len(df_lavoro)
+                            totale_saltate = len(id_righe_saltate)
                             righe_con_fiscale = int(
                                 (
                                     (df_lavoro["_piva_input_norm"] != "")
                                     | (df_lavoro["_cf_input_norm"] != "")
                                 ).sum()
                             )
-                            righe_con_sito = int((df_lavoro["_sito_input_norm"] != "").sum())
 
                             st.write(
-                                f"**File caricato:** `{file_name}` — **Imprese da elaborare:** `{totale_da_elaborare}`"
+                                f"**File caricato:** `{file_name}` — "
+                                f"**Imprese totali:** `{totale_file}` — "
+                                f"**Da cercare:** `{totale_da_elaborare}`"
                             )
 
                             c1, c2, c3, c4 = st.columns(4)
-                            c1.metric("Imprese in ricerca verificata", totale_da_elaborare)
-                            c2.metric("Con P.IVA / C.F. già presenti", righe_con_fiscale)
-                            c3.metric("Con Sito Web da scansionare", righe_con_sito)
-                            c4.metric("Email/Tel originali oscurati", "100% protetti")
+                            c1.metric("Imprese da cercare", totale_da_elaborare)
+                            c2.metric("Saltate (email + tel. presenti)", totale_saltate)
+                            c3.metric("Con P.IVA / C.F. (da cercare)", righe_con_fiscale)
+                            c4.metric("Contatti originali oscurati", "100% protetti")
 
+                            if totale_saltate > 0 and totale_da_elaborare > 0:
+                                st.info(
+                                    f"**{totale_saltate}** imprese hanno già Email e Telefono/Cellulare: "
+                                    "non verranno cercate da PCF e saranno riportate intatte nel file finale."
+                                )
+
+                            if totale_da_elaborare > 1500:
+                                st.warning(
+                                    f"File molto grande (**{totale_da_elaborare}** imprese da cercare). "
+                                    "PCF salva il progresso ogni 25 righe su Supabase e si **auto-riavvia da solo** "
+                                    "in caso di riavvio del server finché la pagina resta aperta o viene riaperta."
+                                )
+
+                            info_cell = (
+                                f" | Cellulare: `{cols_map['cellulare']}`"
+                                if cols_map.get("cellulare")
+                                else ""
+                            )
                             st.caption(
                                 f"Colonne rilevate — Denominazione: `{cols_map['azienda']}` | "
                                 f"Località: `{cols_map['localita'] or 'Non presente'}` | "
                                 f"P.IVA: `{cols_map['piva'] or 'Non presente'}` | "
                                 f"C.F.: `{cols_map['cf'] or 'Non presente'}` | "
                                 f"Email: `{cols_map['email'] or 'Non presente'}` | "
-                                f"Telefono: `{cols_map['telefono'] or 'Non presente'}` | "
+                                f"Telefono: `{cols_map['telefono'] or 'Non presente'}`"
+                                f"{info_cell} | "
                                 f"Sito Web: `{cols_map['sito'] or 'Non presente'}`"
                             )
 
@@ -3849,8 +4297,8 @@ with tab_ricerca:
                                 usa_gemini_search = st.checkbox(
                                     "Attiva recupero su Google Search (tramite Gemini) se mancano email, telefono o sito",
                                     value=False,
-                                    disabled=not bool(st.session_state.gemini_api_key),
-                                    help="Usa solo denominazione, P.IVA/C.F., località e sito web pubblico (mai email o telefoni del file originale) per cercare su Google i contatti ancora mancanti.",
+                                    disabled=(not bool(st.session_state.gemini_api_key)) or (totale_da_elaborare == 0),
+                                    help="Usa solo denominazione, P.IVA/C.F. e località (mai i contatti del file originale) per cercare su Google i contatti ancora mancanti.",
                                     key=f"chk_gemini_{prof}",
                                 )
                             with col_opt2:
@@ -3869,23 +4317,45 @@ with tab_ricerca:
                             with st.expander("Anteprima file caricato (originale)", expanded=False):
                                 st.dataframe(df_backup.head(20), use_container_width=True)
 
-                            if st.button("Avvia ricerca in background", type="primary", key=f"start_{prof}"):
-                                avviato = avvia_job_background(
-                                    profilo=prof,
-                                    file_originale=file_name,
-                                    output_filename=output_filename,
-                                    df_backup=df_backup,
-                                    df_lavoro=df_lavoro,
-                                    cols_map=cols_map,
-                                    places_api_key=st.session_state.places_api_key,
-                                    gemini_api_key=st.session_state.gemini_api_key,
-                                    usa_gemini_search=usa_gemini_search,
+                            if totale_da_elaborare == 0:
+                                st.success(
+                                    "Tutte le imprese del file hanno già Email e Telefono/Cellulare: "
+                                    "non serve alcuna ricerca. Puoi scaricare direttamente il file finale pronto."
                                 )
-                                if avviato:
-                                    st.rerun()
-                                else:
-                                    st.warning(f"Su {prof} è già attiva una ricerca in corso.")
+                                _, _, excel_pronto, _ = riallinea_e_crea_excel_2_fogli(
+                                    df_backup=df_backup,
+                                    risultati_primari_per_id={},
+                                    cols_map=cols_map,
+                                    id_righe_saltate=id_righe_saltate,
+                                )
+                                st.download_button(
+                                    label=f"Scarica {output_filename}",
+                                    data=excel_pronto,
+                                    file_name=output_filename,
+                                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                    type="primary",
+                                    key=f"dl_all_skipped_{prof}_{file_name}",
+                                )
+                            else:
+                                if st.button("Avvia ricerca in background", type="primary", key=f"start_{prof}"):
+                                    avviato = avvia_job_background(
+                                        profilo=prof,
+                                        file_originale=file_name,
+                                        output_filename=output_filename,
+                                        df_backup=df_backup,
+                                        df_lavoro=df_lavoro,
+                                        id_righe_saltate=id_righe_saltate,
+                                        cols_map=cols_map,
+                                        places_api_key=st.session_state.places_api_key,
+                                        gemini_api_key=st.session_state.gemini_api_key,
+                                        usa_gemini_search=usa_gemini_search,
+                                    )
+                                    if avviato:
+                                        st.rerun()
+                                    else:
+                                        st.warning(f"Su {prof} è già attiva una ricerca in corso.")
 
+            # STEP 4: ULTIMO RISULTATO COMPLETATO PER QUESTO PROFILO
             if job_corrente and job_corrente.get("stato") in ("Completato", "Interrotto (parziale)", "Errore"):
                 st.divider()
                 if job_corrente.get("stato") == "Errore":
@@ -3964,9 +4434,22 @@ with tab_storico:
             file_orig = item.get("file_originale", "-")
             file_out = item.get("file_output", "risultato.xlsx")
             stato_item = item.get("stato", "-")
-            elab_item = item.get("righe_elaborate", 0)
-            tot_item = item.get("totale_righe", 0)
+            elab_item = int(item.get("righe_elaborate", 0) or 0)
+            tot_item = int(item.get("totale_righe", 0) or 0)
             s_path = item.get("storage_path", "")
+
+            davvero_in_corso = job_attivo_in_memoria(jid)
+            if stato_item == "In corso" and not davvero_in_corso:
+                stato_mostrato = "Interrotto (server riavviato)"
+            else:
+                stato_mostrato = stato_item
+
+            puo_riprendere = bool(
+                supabase_attivo
+                and not davvero_in_corso
+                and elab_item < tot_item
+                and stato_item in ("In corso", "Interrotto (parziale)", "Errore")
+            )
 
             with st.container(border=True):
                 col_a, col_b, col_c = st.columns([4, 3, 2])
@@ -3974,7 +4457,7 @@ with tab_storico:
                     st.markdown(f"**{file_orig}**")
                     st.caption(
                         f"Data: {data_str} | Profilo: **{prof_item}** | "
-                        f"Stato: **{stato_item}** ({elab_item}/{tot_item} imprese)"
+                        f"Stato: **{stato_mostrato}** ({elab_item}/{tot_item} imprese)"
                     )
                 with col_b:
                     st.caption(
@@ -3989,13 +4472,50 @@ with tab_storico:
                 with col_c:
                     bytes_pronti = item.get("_excel_bytes") or st.session_state.storico_file_cache.get(jid)
 
+                    if puo_riprendere:
+                        if st.button(
+                            f"Riprendi da {elab_item + 1}/{tot_item}",
+                            type="primary",
+                            use_container_width=True,
+                            key=f"hist_resume_{jid}",
+                        ):
+                            prof_dest = (
+                                st.session_state.profilo_attivo
+                                if st.session_state.profilo_attivo in PROFILI_SECRETS
+                                else (prof_item if prof_item in PROFILI_SECRETS else "PCF1")
+                            )
+                            maps_k, gem_k = carica_chiavi_profilo(prof_dest)
+                            if not maps_k:
+                                st.error(
+                                    f"Chiave Google Maps mancante per {prof_dest}. "
+                                    "Seleziona un profilo valido nella prima scheda."
+                                )
+                            elif profilo_in_esecuzione(prof_dest):
+                                st.warning(
+                                    f"Su {prof_dest} è già attiva un'altra ricerca. "
+                                    "Seleziona un altro profilo (PCF1/PCF2/PCF3) nella prima scheda e riprova."
+                                )
+                            else:
+                                with st.spinner(f"Ripresa ricerca su {prof_dest}..."):
+                                    ok_res, err_res = riprendi_job_da_supabase(
+                                        item, prof_dest, maps_k, gem_k, supa_url_cfg, supa_key_cfg
+                                    )
+                                if ok_res:
+                                    st.session_state.profilo_attivo = prof_dest
+                                    st.session_state.places_api_key = maps_k
+                                    st.session_state.gemini_api_key = gem_k
+                                    st.success(f"Ricerca ripresa su {prof_dest}! Apri la scheda 'Nuova ricerca / In corso'.")
+                                    st.rerun()
+                                else:
+                                    st.error(err_res)
+
                     if bytes_pronti:
                         st.download_button(
                             label="Scarica Excel",
                             data=bytes_pronti,
                             file_name=file_out,
                             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                            type="primary",
+                            type="secondary" if puo_riprendere else "primary",
                             use_container_width=True,
                             key=f"hist_dl_{jid}",
                         )
@@ -4014,9 +4534,9 @@ with tab_storico:
                             else:
                                 st.error(f"Errore download: {err_dl}")
                     else:
-                        st.caption("File non ancora pronto")
+                        st.caption("File Excel non ancora generato")
 
-                    if supabase_attivo and stato_item != "In corso":
+                    if supabase_attivo and not davvero_in_corso:
                         if st.button("Elimina", use_container_width=True, key=f"hist_del_{jid}"):
                             ok_del, err_del = supabase_elimina_ricerca(
                                 jid, s_path, supa_url_cfg, supa_key_cfg
@@ -4029,6 +4549,7 @@ with tab_storico:
                             else:
                                 st.error(f"Errore eliminazione: {err_del}")
 
+                # Anteprima dei due fogli direttamente nello Storico
                 if st.session_state.storico_anteprima_id == jid and bytes_pronti:
                     try:
                         df_h1 = pd.read_excel(io.BytesIO(bytes_pronti), sheet_name="Contatti_Principali", dtype=str)

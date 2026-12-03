@@ -125,12 +125,10 @@ DOMINI_NON_UFFICIALI = (
     "sentry.io", "schema.org", "w3.org",
 )
 
-# Esclusioni mirate SOLO per la ricerca del sito ufficiale su DuckDuckGo
+# Esclusioni mirate leggere SOLO per la ricerca del sito ufficiale su DuckDuckGo
 # (NON usate nella ricerca fiscale di P.IVA/CF)
 DDG_ESCLUSIONI_DIRECTORY = (
-    "-site:ufficiocamerale.it -site:aziende.it -site:money.it "
-    "-site:reportaziende.it -site:fatturatoitalia.it -site:dnb.com "
-    "-site:informazione-aziende.it -site:registroaziende.it"
+    "-site:ufficiocamerale.it -site:aziende.it -site:money.it -site:dnb.com"
 )
 
 PREFISSI_HOST_DIRECTORY = (
@@ -417,7 +415,7 @@ L'app cerca di darti solo contatti affidabili: se non è sicura di un dato, pref
 
 Per ogni azienda controlla prima i dati fiscali (se necessari), passa su **Google Maps** e scansiona subito il **sito ufficiale** (sia quello eventualmente già presente nel tuo file, sia quello trovato su Maps) per cercare email e recapiti.
 
-Se manca ancora almeno uno tra email, telefono o sito web, fa una ricerca mirata su **DuckDuckGo** (anche direttamente sul dominio del sito ufficiale e, se attivo, un recupero su **Google Search**) per completare i contatti e recuperare i link ai social o a PagineGialle/PagineBianche.
+Appena trova tutti e tre i contatti principali (**Email, Telefono e Sito Web**), si ferma subito e passa all'azienda successiva. Se manca ancora almeno uno di questi tre, fa una ricerca mirata su **DuckDuckGo** (e, se attivo, un recupero su **Google Search**).
 
 ### La tua privacy
 Le tue **email e numeri di telefono già salvati non vengono mai letti** dai motori di ricerca o dai servizi esterni durante la ricerca: l'app li nasconde prima di partire e li rimette a posto solo alla fine, via codice.
@@ -927,7 +925,7 @@ def normalizza_e_valida_telefono(raw_phone, piva_nota="", cf_noto="", da_google_
         return f"{cifre[:3]} {cifre[3:6]} {cifre[6:]}"
     elif cifre.startswith("0"):
         min_len = 8 if da_google_maps else 9
-        max_len = 11 if da_google_maps else 10
+        max_len = 11
         if not (min_len <= len(cifre) <= max_len) or cifre.startswith("00"):
             return ""
         return re.sub(r"\s+", " ", pulito) if da_google_maps else cifre
@@ -1692,7 +1690,6 @@ def cerca_contatti_su_dominio_ddg(dominio, piva_nota="", cf_noto=""):
                 snippet, piva_nota=piva_nota, cf_noto=cf_noto
             )
             if q_idx == 1:
-                # Per la ricerca globale "@dominio", accetta solo email con quel dominio esatto
                 em_s = [e for e in em_s if e.endswith(f"@{dominio}")]
                 tel_s = []
 
@@ -1889,13 +1886,8 @@ def estrai_dati_da_sito(
     if not da_input_utente and len(set(pive_trovate)) >= 4 and not match_fiscale:
         return False, "", "", "", [], [], False, False, {}
 
-    # Stop anticipato: se il sito viene dal file utente e ha già trovato email+tel (e P.IVA se mancava), evita pagine inutili
-    serve_esplorare = (
-        len(emails_trovate) == 0
-        or len(telefoni_trovati) == 0
-        or (not piva_nota and len(pive_trovate) == 0)
-        or (not da_input_utente and bool(piva_nota or cf_noto) and not match_fiscale)
-    )
+    # Se abbiamo già trovato sia Email che Telefono in homepage, ci fermiamo subito
+    serve_esplorare = len(emails_trovate) == 0 or len(telefoni_trovati) == 0
 
     if serve_esplorare:
         pagine_da_visitare = []
@@ -1930,13 +1922,7 @@ def estrai_dati_da_sito(
 
         for link in pagine_da_visitare[:5]:
             scansiona_pagina(link)
-            if da_input_utente and len(emails_trovate) > 0 and len(telefoni_trovati) > 0:
-                break
-            if (
-                len(emails_trovate) > 0
-                and len(telefoni_trovati) > 0
-                and (match_fiscale or len(pive_trovate) > 0 or not (piva_nota or cf_noto))
-            ):
+            if len(emails_trovate) > 0 and len(telefoni_trovati) > 0:
                 break
 
         if len(emails_trovate) == 0:
@@ -1944,7 +1930,7 @@ def estrai_dati_da_sito(
             base_origin = f"{parsed_root.scheme}://{parsed_root.netloc}"
             for path_std in ["/contatti/", "/contatti", "/contact/", "/contact", "/privacy-policy/"]:
                 scansiona_pagina(base_origin + path_std)
-                if len(emails_trovate) > 0:
+                if len(emails_trovate) > 0 and len(telefoni_trovati) > 0:
                     break
 
     if not da_input_utente and len(set(pive_trovate)) >= 5 and not match_fiscale:
@@ -2077,7 +2063,7 @@ def estrai_dati_da_sito(
 
 
 # ==========================================
-# LIVELLO 3: RICERCA WEB ESTESA DUCKDUCKGO (OTTIMIZZATA)
+# LIVELLO 3: RICERCA WEB ESTESA DUCKDUCKGO
 # ==========================================
 def visita_scheda_terza_verificata(
     url, nome_azienda, citta="", cap="", piva_nota="", cf_noto=""
@@ -2186,7 +2172,6 @@ def cerca_su_duckduckgo_web(
     )
     queries.append(query_base)
 
-    # Query mirata per contatti / sito ufficiale
     query_contatti = (
         f'"{nome_breve}" (contatti OR email OR "sito ufficiale") {localita} {DDG_ESCLUSIONI_DIRECTORY}'.strip()
     )
@@ -2283,9 +2268,8 @@ def cerca_su_duckduckgo_web(
                 if len(altri_link) < 3 and (match_fisc_snip or match_nome_snip):
                     altri_link.append(link)
 
-        # Se abbiamo già contatti e almeno un buon candidato sito (o dominio già noto), fermiamo le query extra
         ha_buon_sito = bool(dominio_verificato) or any(s <= -7 for s, _ in candidati_sito)
-        if q_idx == 0 and emails_totali and telefoni_totali and ha_buon_sito:
+        if emails_totali and telefoni_totali and ha_buon_sito:
             break
         if q_idx == 1 and (emails_totali or telefoni_totali) and ha_buon_sito:
             break
@@ -3100,7 +3084,7 @@ def esegui_ricerca_background(
                     not sito_verificato
                     or (
                         estrai_dominio(sito_maps_raw) != estrai_dominio(sito_verificato)
-                        and (not email_sito or not tel_sito)
+                        and (not email_sito or not (dati_maps.get("Telefono_Maps") or tel_sito))
                     )
                 ):
                     (
@@ -3169,7 +3153,7 @@ def esegui_ricerca_background(
                 if not piva_finale and cf_finale and valida_piva(cf_finale) and "fondazione" not in azienda.lower():
                     piva_finale = cf_finale
 
-                # LIVELLO 3: DuckDuckGo Web (si salta SOLO se abbiamo già email, telefono E sito)
+                # LIVELLO 3: DuckDuckGo Web (si salta subito se abbiamo già Email, Telefono E Sito)
                 pive_web = []
                 cf_web = []
                 manca_tel = not (dati_maps["Telefono_Maps"] or tel_sito)
@@ -3212,6 +3196,7 @@ def esegui_ricerca_background(
                         dati_maps[sk] = socials_trovati[sk]
 
                 # LIVELLO 4 (RECUPERO): Google Search tramite Gemini
+                # Se Email, Telefono e Sito sono già tutti presenti, si ferma subito
                 email_gemini = ""
                 tel_gemini = ""
                 pec_trovata = ""
@@ -3222,9 +3207,8 @@ def esegui_ricerca_background(
                     dati_maps.get("Telefono_Maps") or tel_sito or dati_maps.get("Telefono_Web")
                 )
                 ancora_manca_sito = not sito_verificato
-                ancora_manca_piva = not piva_finale
 
-                if ancora_manca_email or ancora_manca_tel or ancora_manca_sito or ancora_manca_piva:
+                if ancora_manca_email or ancora_manca_tel or ancora_manca_sito:
                     if not usa_gemini_search or not gemini_api_key:
                         stato_google_search = "Disattivato"
                     elif gemini_disabilitato_errore:
@@ -3303,26 +3287,6 @@ def esegui_ricerca_background(
                         if (email_gemini or tel_gemini) and not motivo_verifica:
                             motivo_verifica = "Alta (Google Search verificato)"
 
-                # Fallback fiscale
-                if not piva_finale:
-                    piva_fb, cf_fb = cerca_piva_cf_fallback(
-                        azienda,
-                        indirizzo=indirizzo_maps,
-                        cap=cap_maps,
-                        citta=loc_effettiva,
-                        piva_nota=piva_nota,
-                        cf_noto=cf_noto,
-                    )
-                    if piva_fb:
-                        piva_finale = piva_fb
-                        cf_finale = cf_finale or cf_fb
-                    elif pive_web and not cf_noto:
-                        piva_finale = seleziona_migliore(pive_web)
-                        cf_finale = cf_finale or (seleziona_migliore(cf_web) if cf_web else piva_finale)
-
-                if not cf_finale and piva_finale:
-                    cf_finale = piva_finale
-
                 email_trovata = unisci_valori(
                     email_sito,
                     dati_maps.get("Email_Web", ""),
@@ -3350,6 +3314,27 @@ def esegui_ricerca_background(
                                 tel_candidati.append(v)
 
                 telefono_trovato = unisci_valori(*tel_candidati, lowercase=False, max_items=2)
+                contatti_completi = bool(email_trovata and telefono_trovato and sito_verificato)
+
+                # Fallback fiscale solo se non abbiamo già tutti i contatti necessari
+                if not piva_finale and not contatti_completi:
+                    piva_fb, cf_fb = cerca_piva_cf_fallback(
+                        azienda,
+                        indirizzo=indirizzo_maps,
+                        cap=cap_maps,
+                        citta=loc_effettiva,
+                        piva_nota=piva_nota,
+                        cf_noto=cf_noto,
+                    )
+                    if piva_fb:
+                        piva_finale = piva_fb
+                        cf_finale = cf_finale or cf_fb
+                    elif pive_web and not cf_noto:
+                        piva_finale = seleziona_migliore(pive_web)
+                        cf_finale = cf_finale or (seleziona_migliore(cf_web) if cf_web else piva_finale)
+
+                if not cf_finale and piva_finale:
+                    cf_finale = piva_finale
 
                 if not motivo_verifica:
                     if dati_maps.get("Trovato_Maps") == "Sì" and telefono_trovato:
@@ -3426,6 +3411,10 @@ def esegui_ricerca_background(
                 if score_cand > miglior_punteggio_riga:
                     miglior_punteggio_riga = score_cand
                     miglior_risultato_riga = record_risultato
+
+                # Appena trovati Email, Telefono e Sito Web, si ferma subito senza guardare altri candidati
+                if contatti_completi:
+                    break
 
             if miglior_risultato_riga is not None:
                 risultati_primari_per_id[id_riga] = miglior_risultato_riga
